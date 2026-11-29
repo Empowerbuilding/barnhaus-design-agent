@@ -29,9 +29,12 @@ class BridgeHelper:
         self.s = requests.Session()
 
     def call(self, tool: str, params: Optional[dict] = None) -> dict:
-        r = self.s.post(f"{self.base_url}/execute", json={"tool": tool, "params": params or {}}, timeout=90)
+        r = self.s.post(f"{self.base_url}/execute", json={"command": tool, "params": params or {}}, timeout=90)
         r.raise_for_status()
-        return r.json()
+        d = r.json()
+        if "Status" in d and "success" not in d:
+            return {"success": d.get("Status") == "ok", "result": d.get("Result"), "error": d.get("Message")}
+        return d
 
     def inv(self, target_id=None, class_name=None, method_name=None, arguments=None):
         p: Dict[str, Any] = {"method_name": method_name, "arguments": arguments or [], "use_transaction": False}
