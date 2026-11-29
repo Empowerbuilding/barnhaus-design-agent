@@ -482,12 +482,31 @@ def _check_sink_seating(elements):
     return issues
 
 
-def _check_ceiling_boundaries(elements, rooms):
+def _check_ceiling_boundaries(elements, rooms, context=None):
     """Ceilings must stay inside room boundaries — the kitchen-ceiling-into-
     living-room class of error. Protrusion past ALL rooms = fix; spanning
-    multiple rooms = consider (open-plan may be intentional)."""
+    multiple rooms = consider (open-plan may be intentional).
+    Orphaned template rooms outside the building's Walls XY envelope are ignored."""
     ceilings = [e for e in elements if e["category"] == "Ceilings" and e["bbox"]]
-    room_bbs = [r["bbox"] for r in rooms if r["bbox"]]
+    all_walls = [
+        e["bbox"] for e in (list(elements) + list(context or []))
+        if e.get("category") == "Walls" and e.get("bbox")
+    ]
+    if all_walls:
+        w_min_x = min(w["min"]["x"] for w in all_walls) - 2.0
+        w_max_x = max(w["max"]["x"] for w in all_walls) + 2.0
+        w_min_y = min(w["min"]["y"] for w in all_walls) - 2.0
+        w_max_y = max(w["max"]["y"] for w in all_walls) + 2.0
+        room_bbs = []
+        for r in rooms:
+            rb = r.get("bbox")
+            if not rb:
+                continue
+            rcx, rcy = _center_xy(rb)
+            if w_min_x <= rcx <= w_max_x and w_min_y <= rcy <= w_max_y:
+                room_bbs.append(rb)
+    else:
+        room_bbs = [r["bbox"] for r in rooms if r["bbox"]]
     issues = []
     for ce in ceilings:
         inside_any = False
@@ -737,7 +756,7 @@ def run_model_work_qa(element_ids=None, categories=None, must_cover=None):
     all_issues = []
     all_issues += _check_naming_discipline(elements)
     all_issues += _check_sink_seating(elements)
-    all_issues += _check_ceiling_boundaries(elements, rooms)
+    all_issues += _check_ceiling_boundaries(elements, rooms, context)
     all_issues += _check_duplicates(elements, context)
     all_issues += _check_floor_mounted(elements, levels)
     all_issues += _check_openings(elements)
