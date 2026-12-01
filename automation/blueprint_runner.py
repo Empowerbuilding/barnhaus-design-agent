@@ -40,9 +40,9 @@ ALERT_CHANNEL = "tony-alerts"
 ORG_ID = "1c466ccb-ef35-4ba4-bf00-5fcabf20edec"
 ENV_FILE = "/root/design-brain/env.sh"
 PROJECTS_DIR = "/home/node/.openclaw/workspace/projects"
-STALL_MIN_MINUTES = 45   # hard ceiling floor regardless of est_minutes
+STALL_MIN_MINUTES = 75   # raised 45 -> 75 (Mitch & Michael 2026-12-01: full single-pass room builds, no 30-min mid-room cutoffs)
 IDLE_MIN_MINUTES = 10    # no gateway activity at all -> re-brief after this
-ORPHAN_MIN_MINUTES = 30  # gateway alive but phase unsignaled -> re-brief after this
+ORPHAN_MIN_MINUTES = 60  # raised 30 -> 60 (gateway alive; phase_heartbeat.json keeps active runs alive up to ALIVE_CEILING)
 
 # ---- re-brief guard (fix list item 12, 2026-11-15) ----
 # Seen on 2026-11-14/15 (D0, D1, P5-105, P5-104): a phase that ran longer than the stall
