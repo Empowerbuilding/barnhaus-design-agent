@@ -81,21 +81,25 @@ SIGNAL_STATUSES = ("done", "blocked", "awaiting_decision", "pending")
 # A failed pack never stops a dispatch.
 WORKSPACE_DIR = PROJECTS_DIR.rsplit("/", 1)[0]
 PACK_TOOL = WORKSPACE_DIR + "/automation/phase_pack.py"
+CONTEXT_PACK_TOOL = WORKSPACE_DIR + "/automation/build_context_pack.py"
+CONTRACT_INGEST_TOOL = WORKSPACE_DIR + "/automation/contract_v21_ingest.py"
 PACK_TIMEOUT_SECONDS = 60        # the tool took well under a second on a 470 KB work order
 # Phase class. A newly compiled work order carries on each phase "phase_class"
 # ("judgment" | "mechanical") and "phase_class_reason". Missing or unknown = "judgment".
 PHASE_CLASSES = ("judgment", "mechanical")
 DEFAULT_PHASE_CLASS = "judgment"
 PHASE_CLASS_REASON_CUT = 200     # characters of the reason kept in state, log and message
-# Model per phase class. LEFT EMPTY ON PURPOSE. The person who owns the gateway fills it,
-# for example {"judgment": "<model id>", "mechanical": "<model id>"}, and wires the session
-# model pinning on the gateway side. The runner has NO pinning mechanism. With this map
-# empty the runner behaves exactly as without it. With an entry for the class of a phase,
-# the runner only writes that model id into the phase state ("model_wanted") and the log
-# line; it does not change which model runs the phase.
-MODEL_BY_CLASS = {}
-# The sentence a dispatch message carries when a pack exists. The runner does not create
-# sessions: a new session per dispatch is the gateway owner's side.
+# Phase 2 Model Policy (Mitch 2026-11-30):
+#   - Stage 1 (scan / 2D prep / pack compile) + Front Desk = Google ("google/gemini-4-carbon")
+#   - Stage 2 (isolated live 3D Revit room worker ONLY)    = "anthropic/claude-fable-5-2" (wrong-model = STOP)
+#   - ZERO Claude Fable permitted outside Stage 2 live 3D Revit worker phases.
+STAGE1_GOOGLE_MODEL = "google/gemini-4-carbon"
+STAGE2_REVIT_MODEL = "anthropic/claude-fable-5-2"
+ALLOWED_FABLE_STAGES = ("stage2_revit_worker",)
+MODEL_BY_CLASS = {
+    "mechanical": STAGE1_GOOGLE_MODEL,
+    "judgment": STAGE2_REVIT_MODEL,
+}
 FRESH_SESSION_NOTE = "This phase is meant to start in a fresh session with only this pack."
 
 # ---- token telemetry, filled from OUTSIDE the turn (M2 condition 3, 2026-11-11) ----
@@ -187,8 +191,28 @@ def portal_post(key, channel, content, wake):
         return r.status == 201
 
 
+def _in_container():
+    """True when running directly inside the blueprint container (e.g. CLI dry-run/tests)."""
+    import shutil
+    return os.path.isdir(WORKSPACE_DIR) and shutil.which("docker") is None
+
+
+def _container_run(cmd_args, input_text=None, timeout=30):
+    """Run cmd_args inside the blueprint container (or locally when already inside it)."""
+    if _in_container():
+        return subprocess.run(cmd_args, input=input_text, capture_output=True, text=True, timeout=timeout)
+    prefix = ["docker", "exec", "-i", CONTAINER] if input_text is not None else ["docker", "exec", CONTAINER]
+    return subprocess.run(prefix + list(cmd_args), input=input_text, capture_output=True, text=True, timeout=timeout)
+
+
 def docker_read(path):
     """Read a file from the blueprint container. None if missing."""
+    if _in_container():
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return f.read()
+        except Exception:
+            return None
     try:
         out = subprocess.run(["docker", "exec", CONTAINER, "cat", path],
                              capture_output=True, text=True, timeout=15)
@@ -197,6 +221,22 @@ def docker_read(path):
         return out.stdout
     except Exception:
         return None
+
+
+def docker_write(path, content):
+    """Write UTF-8 text to a file in the blueprint container."""
+    if _in_container():
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return True
+    try:
+        out = subprocess.run(
+            ["docker", "exec", "-i", CONTAINER, "sh", "-c", 'mkdir -p "$(dirname "$1")" && cat > "$1"', "sh", path],
+            input=content, capture_output=True, text=True, timeout=20)
+        return out.returncode == 0
+    except Exception:
+        return False
 
 
 def query_usage(start_epoch, end_epoch):
@@ -269,13 +309,31 @@ def fill_usage(name, proj):
         # not written: leave it for the next pass
 
 
+def ingest_emitted_contracts(key=None):
+    """Poll blueprint-mitch handoff posts for inline intent-contract/2.1 payloads and
+    compile them into projects/<folder>/work_order.json (replaces stale local intent reads)."""
+    try:
+        env_args = ["env", f"PORTAL_KEY={key}"] if key else []
+        out = _container_run(
+            env_args + ["python3", CONTRACT_INGEST_TOOL, "--poll-portal", "--channel", CHANNEL],
+            timeout=45,
+        )
+        if out.returncode == 0 and (out.stdout or "").strip():
+            res = json.loads(out.stdout.strip().splitlines()[-1])
+            for item in res.get("ingested") or []:
+                log(f"ingested emitted {item.get('source_contract_schema')} -> "
+                    f"{item.get('work_order_path')} (dry_run={item.get('dry_run')}, "
+                    f"rooms_approved={item.get('rooms_approved')})")
+            return res
+    except Exception as e:
+        log(f"emitted contract ingest check skipped: {e}")
+    return {"ok": False, "ingested": []}
+
+
 def find_work_orders():
     """Return {project_name: work_order_dict} for every project with one."""
     try:
-        out = subprocess.run(
-            ["docker", "exec", CONTAINER, "sh", "-c",
-             f"ls -d {PROJECTS_DIR}/*/ 2>/dev/null"],
-            capture_output=True, text=True, timeout=15)
+        out = _container_run(["sh", "-c", f"ls -d {PROJECTS_DIR}/*/ 2>/dev/null"], timeout=15)
         if out.returncode != 0:
             return {}
     except Exception:
@@ -497,10 +555,48 @@ def phase_class_line(phase):
 
 
 def model_for_class(phase_class):
-    """Model id the gateway owner put into MODEL_BY_CLASS for this class; None while the
-    map is empty. The runner only records it; it pins nothing."""
+    """Model id for this phase class under Mitch's Phase 2 model policy."""
     model = MODEL_BY_CLASS.get(phase_class)
     return str(model) if model else None
+
+
+def enforce_phase_model_policy(phase):
+    """Enforce Mitch's strict model policy on a phase:
+      - stage2_revit_worker -> MUST pin anthropic/claude-fable-5-2 with wrong_model_action=STOP
+      - any other execution_stage (stage1_scan_2d, front_desk, etc.) -> Google model ONLY; Fable = HARD STOP.
+    Returns (ok: bool, model_required: str, reason: str)."""
+    if not isinstance(phase, dict):
+        return False, "", "STOP: phase is not a dict"
+    mp = phase.get("model_policy") if isinstance(phase.get("model_policy"), dict) else {}
+    stage = str(phase.get("execution_stage") or mp.get("stage") or "").strip()
+    cls = model_class_for(phase)
+    model_req = str(
+        mp.get("model_required")
+        or phase.get("model_required")
+        or (STAGE2_REVIT_MODEL if stage in ALLOWED_FABLE_STAGES else (STAGE1_GOOGLE_MODEL if stage else model_for_class(cls)))
+        or ""
+    ).strip()
+    wrong_action = str(mp.get("wrong_model_action") or phase.get("wrong_model_action") or "STOP").strip().upper()
+
+    if stage in ALLOWED_FABLE_STAGES:
+        if model_req != STAGE2_REVIT_MODEL:
+            return (False, model_req,
+                    f"STOP: Stage 2 Revit worker must pin {STAGE2_REVIT_MODEL}, got {model_req!r}")
+        if wrong_action != "STOP":
+            return (False, model_req,
+                    f"STOP: Stage 2 Revit worker requires wrong_model_action='STOP', got {wrong_action!r}")
+        return True, model_req, "stage2_revit_worker pinned to anthropic/claude-fable-5-2 (wrong-model=STOP)"
+
+    if stage:
+        if "fable" in model_req.lower() or model_req.startswith("anthropic/"):
+            return (False, model_req,
+                    f"STOP: Claude Fable ({model_req!r}) is forbidden outside Stage 2 Revit worker (stage={stage!r})")
+        if not model_req.startswith("google/"):
+            return (False, model_req,
+                    f"STOP: Non-Stage-2 phase (stage={stage!r}) must use Google model, got {model_req!r}")
+        return True, model_req, f"{stage} pinned to {model_req} (no Fable outside Stage 2)"
+
+    return True, model_req, f"legacy phase class {cls} -> {model_req}"
 
 
 def fresh_session_note():
@@ -514,9 +610,14 @@ def pack_rel_path(name, pid):
 
 
 def pack_command(name, pid):
-    """The command that builds the pack of one phase, run in the container."""
-    return ["docker", "exec", CONTAINER, "python3", PACK_TOOL,
-            "--project", str(name), "--phase", str(pid), "--write"]
+    """The command that builds the standard pack + context pack (wall_face_helper + FAMILY_ORIGIN_METADATA)."""
+    shell_cmd = (
+        f'python3 "{PACK_TOOL}" --project "{name}" --phase "{pid}" --write && '
+        f'python3 "{CONTEXT_PACK_TOOL}" --project "{name}" --phase "{pid}" --merge-into-phase-pack'
+    )
+    if _in_container():
+        return ["sh", "-c", shell_cmd]
+    return ["docker", "exec", CONTAINER, "sh", "-c", shell_cmd]
 
 
 def run_pack_command(name, pid):
@@ -566,10 +667,13 @@ def prepare_dispatch(name, phase):
         log(f"{name}: {pid} pack not built: {built['why']}. Without a pack the dispatch "
             f"message is the brief text as before.")
     cls = model_class_for(phase)
+    mp_ok, mp_model, mp_reason = enforce_phase_model_policy(phase)
     return {"pack": built["path"] if built["ok"] else None,
             "pack_why": "" if built["ok"] else built["why"],
             "phase_class": cls, "phase_class_reason": phase_class_reason_for(phase),
-            "model_wanted": model_for_class(cls)}
+            "model_wanted": mp_model or model_for_class(cls),
+            "model_policy_ok": mp_ok,
+            "model_policy_reason": mp_reason}
 
 
 def record_dispatch(st, prep):
@@ -606,6 +710,27 @@ def pack_brief(name, wo, phase, pack_path):
         v.append("qa-model gate REQUIRED")
     if verify.get("vision"):
         v.append(f"vision check: {verify['vision']}")
+    _, mp_model, _ = enforce_phase_model_policy(phase)
+    stage = str(phase.get("execution_stage") or "").strip()
+    if stage in ALLOWED_FABLE_STAGES:
+        model_gate_line = (
+            f"MODEL POLICY (HARD STOP): Spawn isolated Stage 2 Revit worker pinned strictly to "
+            f"{STAGE2_REVIT_MODEL} (<120k context, 5m cache TTL). If resolvedModel != {STAGE2_REVIT_MODEL}, "
+            f"STOP IMMEDIATELY with zero Revit calls. Front desk stays on {STAGE1_GOOGLE_MODEL}."
+        )
+    else:
+        model_gate_line = (
+            f"MODEL POLICY (HARD STOP): Execute on Google model ({mp_model or STAGE1_GOOGLE_MODEL}). "
+            f"ZERO Claude Fable allowed outside Stage 2 Revit worker phases."
+        )
+    acc = phase.get("acceptance") if isinstance(phase.get("acceptance"), dict) else {}
+    mls = acc.get("match_locked_sheet") if isinstance(acc.get("match_locked_sheet"), dict) else None
+    acc_line = (
+        f"\nAcceptance (match_locked_sheet): room {mls.get('section_code') or mls.get('room_id')} "
+        f"locked sheet {mls.get('roomVersion', 'v16')} -> {mls.get('sheet_url') or 'see pack spec'} "
+        f"(wall_face_helper flush <= 0.005 ft + FAMILY_ORIGIN_METADATA injected in pack)."
+        if mls else ""
+    )
     return (
         f"▶️ RUNNER — execute phase {phase['id']} of work order "
         f"projects/{name}/work_order.json (\"{phase['title']}\").\n"
@@ -615,6 +740,8 @@ def pack_brief(name, wo, phase, pack_path):
         f"built it right before this message; its State part is as of that minute.\n"
         f"{fresh_session_note()}\n"
         f"{phase_class_line(phase)}\n"
+        f"{model_gate_line}"
+        f"{acc_line}\n"
         f"Follow the Phase Execution Contract in AGENTS.md: execute the phase, run the QA "
         f"gate, SAVE, take the phase backup, append your signal to "
         f"projects/{name}/phase_signals.jsonl, then post the PHASE_DONE card."
@@ -887,6 +1014,70 @@ def process_project(key, state, name, wo):
             log(f"{name}: usage fill failed (ignored): {e}")
     proj = phase_states(state, name, wo)
 
+    # Dry-run mode (Phase 2): resolve full work order, model policy gates, acceptance specs,
+    # and build all phase packs WITHOUT touching Revit or dispatching any live worker.
+    if wo.get("dry_run") is True:
+        cur_key = order_key(wo)
+        if proj.get("dry_run_resolved_key") == cur_key:
+            return
+        resolved_phases = []
+        policy_errors = []
+        for ph in wo.get("phases", []):
+            pid = ph.get("id")
+            prep = prepare_dispatch(name, ph)
+            mp_ok, mp_model, mp_reason = enforce_phase_model_policy(ph)
+            if not mp_ok:
+                policy_errors.append({"phase": pid, "reason": mp_reason})
+            acc = ph.get("acceptance") if isinstance(ph.get("acceptance"), dict) else {}
+            resolved_phases.append({
+                "id": pid,
+                "title": ph.get("title"),
+                "execution_stage": ph.get("execution_stage"),
+                "phase_class": prep["phase_class"],
+                "model_required": mp_model,
+                "model_policy_ok": mp_ok,
+                "model_policy_reason": mp_reason,
+                "pack": prep.get("pack"),
+                "pack_ok": bool(prep.get("pack")),
+                "acceptance_mode": acc.get("mode"),
+                "match_locked_sheet": acc.get("match_locked_sheet"),
+                "verify": ph.get("verify"),
+            })
+        dr_report = {
+            "ok": len(policy_errors) == 0 and all(p["pack_ok"] for p in resolved_phases),
+            "dry_run": True,
+            "project": name,
+            "order_key": cur_key,
+            "resolved_at": _iso(time.time()),
+            "phases_resolved": len(resolved_phases),
+            "policy_errors": policy_errors,
+            "revit_calls": 0,
+            "dispatched_workers": 0,
+            "phases": resolved_phases,
+        }
+        docker_write(
+            f"{PROJECTS_DIR}/{name}/checks/runner_dry_run_resolved.json",
+            json.dumps(dr_report, indent=2),
+        )
+        proj["dry_run_resolved_key"] = cur_key
+        proj["dry_run_ok"] = dr_report["ok"]
+        log(f"{name}: DRY-RUN resolved {len(resolved_phases)} phase(s) "
+            f"(ok={dr_report['ok']}, revit_calls=0, dispatched=0)")
+        if key:
+            try:
+                portal_post(
+                    key,
+                    CHANNEL,
+                    f"🧪 Blueprint runner DRY-RUN resolved `{name}` ({len(resolved_phases)} phases, "
+                    f"packs_ok={all(p['pack_ok'] for p in resolved_phases)}, "
+                    f"policy_ok={len(policy_errors) == 0}, revit_calls=0, dispatched=0) -> "
+                    f"`projects/{name}/checks/runner_dry_run_resolved.json`",
+                    wake=False,
+                )
+            except Exception as e:
+                log(f"{name}: dry-run portal note skipped: {e}")
+        return
+
     # Gate: never dispatch without explicit Mitch approval recorded in the file
     if not wo.get("approved"):
         return
@@ -936,6 +1127,15 @@ def process_project(key, state, name, wo):
                 continue
             if not deps_done(wo, proj, ph):
                 continue
+            # Enforce strict Phase 2 model policy BEFORE any dispatch (wrong-model = STOP)
+            mp_ok, mp_model, mp_reason = enforce_phase_model_policy(ph)
+            if not mp_ok:
+                st.update({"status": "blocked", "note": mp_reason})
+                log(f"🚫 {name}: {pid} BLOCKED by model policy ({mp_reason})")
+                if key:
+                    portal_post(key, ALERT_CHANNEL,
+                                f"🚫 Blueprint runner STOP on {name} {pid}: {mp_reason}", wake=True)
+                break
             # pack + class right before the dispatch; a failed pack = the old brief text
             prep = prepare_dispatch(name, ph)
             portal_post(key, CHANNEL, dispatch_text(name, wo, ph, prep), wake=True)
@@ -1040,9 +1240,40 @@ def process_project(key, state, name, wo):
 
 
 def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="Blueprint work-order runner (host cron + dry-run resolver)")
+    ap.add_argument("--dry-run-contract", default="", help="Ingest a v2.1 contract/handoff file in dry_run mode and resolve without portal/Revit")
+    ap.add_argument("--project-slug", default="", help="Optional target folder slug for --dry-run-contract")
+    ap.add_argument("--state-file", default="", help="Optional state file override for isolated dry-run tests")
+    args, _ = ap.parse_known_args()
+
+    global STATE_PATH
+    if args.state_file:
+        STATE_PATH = args.state_file
+
+    if args.dry_run_contract:
+        cmd = ["python3", CONTRACT_INGEST_TOOL, "--handoff-file", args.dry_run_contract, "--dry-run"]
+        if args.project_slug:
+            cmd += ["--project-slug", args.project_slug]
+        ing = _container_run(cmd, timeout=60)
+        if ing.returncode != 0:
+            log(f"FATAL dry-run ingest failed: {ing.stderr or ing.stdout}")
+            sys.exit(ing.returncode or 1)
+        ing_info = json.loads(ing.stdout.strip())
+        folder = ing_info["folder"]
+        state = load_state()
+        orders = find_work_orders()
+        if folder not in orders:
+            log(f"FATAL dry-run work order missing for {folder}")
+            sys.exit(2)
+        process_project(None, state, folder, orders[folder])
+        save_state(state)
+        return
+
     # single-instance lock via flock is handled by the cron wrapper
     key = load_env()
     state = load_state()
+    ingest_emitted_contracts(key)
     orders = find_work_orders()
     if not orders:
         return  # nothing to do — no work orders exist
