@@ -82,6 +82,7 @@ SIGNAL_STATUSES = ("done", "blocked", "awaiting_decision", "pending")
 WORKSPACE_DIR = PROJECTS_DIR.rsplit("/", 1)[0]
 PACK_TOOL = WORKSPACE_DIR + "/automation/phase_pack.py"
 CONTEXT_PACK_TOOL = WORKSPACE_DIR + "/automation/build_context_pack.py"
+RUN_STATUS_TOOL = WORKSPACE_DIR + "/automation/run_status.py"
 CONTRACT_INGEST_TOOL = WORKSPACE_DIR + "/automation/contract_v21_ingest.py"
 PACK_TIMEOUT_SECONDS = 60        # the tool took well under a second on a 470 KB work order
 # Phase class. A newly compiled work order carries on each phase "phase_class"
@@ -560,32 +561,57 @@ def model_for_class(phase_class):
     return str(model) if model else None
 
 
-def enforce_phase_model_policy(phase):
+def contract_worker_model_for(wo):
+    """Read top-level worker_model from contract/work_order; absent field defaults to Anthropic lane."""
+    if not isinstance(wo, dict):
+        return STAGE2_REVIT_MODEL
+    sc = ((wo.get('source') or {}).get('contract')) or {}
+    mp = wo.get('model_policy') if isinstance(wo.get('model_policy'), dict) else {}
+    wm = str(wo.get('worker_model') or sc.get('worker_model') or mp.get('stage2_revit_worker_model') or '').strip()
+    return wm or STAGE2_REVIT_MODEL
+
+
+def phase_requires_contract_pack(wo, phase):
+    """True if this phase or work order carries contract-pinned context_pack refs (404 = hard stop, no brief fallback)."""
+    if isinstance(phase, dict) and phase.get('context_pack'):
+        return True
+    if isinstance(wo, dict):
+        sc = ((wo.get('source') or {}).get('contract')) or {}
+        if sc.get('house_context_pack') or sc.get('room_context_packs') or wo.get('house_context_pack'):
+            return True
+    return False
+
+
+def enforce_phase_model_policy(phase, wo=None):
     """Enforce Mitch's strict model policy on a phase:
-      - stage2_revit_worker -> MUST pin anthropic/claude-fable-5-2 with wrong_model_action=STOP
-      - any other execution_stage (stage1_scan_2d, front_desk, etc.) -> Google model ONLY; Fable = HARD STOP.
+      - stage2_revit_worker -> MUST pin contract worker_model (anthropic/* lane, default anthropic/claude-fable-5-2) with wrong_model_action=STOP
+      - any other execution_stage (stage1_scan_2d, front_desk, etc.) -> Google model ONLY; Anthropic/Fable = HARD STOP.
     Returns (ok: bool, model_required: str, reason: str)."""
     if not isinstance(phase, dict):
-        return False, "", "STOP: phase is not a dict"
-    mp = phase.get("model_policy") if isinstance(phase.get("model_policy"), dict) else {}
-    stage = str(phase.get("execution_stage") or mp.get("stage") or "").strip()
+        return False, '', 'STOP: phase is not a dict'
+    mp = phase.get('model_policy') if isinstance(phase.get('model_policy'), dict) else {}
+    stage = str(phase.get('execution_stage') or mp.get('stage') or '').strip()
     cls = model_class_for(phase)
+    expected_stage2 = contract_worker_model_for(wo)
     model_req = str(
-        mp.get("model_required")
-        or phase.get("model_required")
-        or (STAGE2_REVIT_MODEL if stage in ALLOWED_FABLE_STAGES else (STAGE1_GOOGLE_MODEL if stage else model_for_class(cls)))
-        or ""
+        mp.get('model_required')
+        or phase.get('model_required')
+        or (expected_stage2 if stage in ALLOWED_FABLE_STAGES else (STAGE1_GOOGLE_MODEL if stage else model_for_class(cls)))
+        or ''
     ).strip()
-    wrong_action = str(mp.get("wrong_model_action") or phase.get("wrong_model_action") or "STOP").strip().upper()
+    wrong_action = str(mp.get('wrong_model_action') or phase.get('wrong_model_action') or 'STOP').strip().upper()
 
     if stage in ALLOWED_FABLE_STAGES:
-        if model_req != STAGE2_REVIT_MODEL:
+        if not expected_stage2.startswith('anthropic/'):
+            return (False, expected_stage2,
+                    f"STOP: Contract worker_model={expected_stage2!r} must be on anthropic/* lane for Stage 2 Revit worker")
+        if model_req != expected_stage2:
             return (False, model_req,
-                    f"STOP: Stage 2 Revit worker must pin {STAGE2_REVIT_MODEL}, got {model_req!r}")
-        if wrong_action != "STOP":
+                    f"STOP: Stage 2 Revit worker must pin {expected_stage2}, got {model_req!r}")
+        if wrong_action != 'STOP':
             return (False, model_req,
                     f"STOP: Stage 2 Revit worker requires wrong_model_action='STOP', got {wrong_action!r}")
-        return True, model_req, "stage2_revit_worker pinned to anthropic/claude-fable-5-2 (wrong-model=STOP)"
+        return True, model_req, f'stage2_revit_worker pinned to {expected_stage2} (wrong-model=STOP)'
 
     if stage:
         if "fable" in model_req.lower() or model_req.startswith("anthropic/"):
@@ -643,6 +669,8 @@ def build_pack(name, pid):
             why = f"the pack command could not be run or did not end ({said})"
         elif code != 0:
             why = f"the pack command ended with exit {code}" + (f" ({said})" if said else "")
+            if code == 5 or 'HARD STOP' in (said or ''):
+                return {"ok": False, "hard_stop": True, "path": rel, "why": why}
         else:
             raw = docker_read(f"{WORKSPACE_DIR}/{rel}")
             if raw is None:
@@ -650,26 +678,30 @@ def build_pack(name, pid):
             elif not raw.strip():
                 why = f"the pack command ended with exit 0 but {rel} is empty"
             else:
-                return {"ok": True, "path": rel, "why": ""}
+                return {"ok": True, "hard_stop": False, "path": rel, "why": ""}
     except Exception as e:
         why = f"the pack step raised {type(e).__name__}: {e}"[:240]
-    return {"ok": False, "path": rel, "why": why}
+    return {"ok": False, "hard_stop": False, "path": rel, "why": why}
 
 
-def prepare_dispatch(name, phase):
+def prepare_dispatch(name, phase, wo=None):
     """Right before a dispatch (first brief or re-brief): build the pack, read the class.
-    -> {"pack": pack path or None, "pack_why": reason when there is no pack,
-        "phase_class", "phase_class_reason", "model_wanted" (None while MODEL_BY_CLASS is empty)}.
-    A pack that was not built is logged here with its reason. Never raises."""
+    HARD STOP when a contract-pinned standard returns 404 (never silently fall back on contract-pack phases)."""
     pid = phase.get("id") if isinstance(phase, dict) else None
     built = build_pack(name, pid)
+    strict_pack = phase_requires_contract_pack(wo, phase)
+    is_hard_stop = bool((not built["ok"]) and (built.get("hard_stop") or strict_pack))
     if not built["ok"]:
-        log(f"{name}: {pid} pack not built: {built['why']}. Without a pack the dispatch "
-            f"message is the brief text as before.")
+        if is_hard_stop:
+            log(f"🚫 {name}: {pid} HARD STOP building contract pack ({built['why']}) — refusing fallback")
+        else:
+            log(f"{name}: {pid} pack not built: {built['why']}. Without a pack the dispatch "
+                f"message is the brief text as before.")
     cls = model_class_for(phase)
-    mp_ok, mp_model, mp_reason = enforce_phase_model_policy(phase)
+    mp_ok, mp_model, mp_reason = enforce_phase_model_policy(phase, wo=wo)
     return {"pack": built["path"] if built["ok"] else None,
             "pack_why": "" if built["ok"] else built["why"],
+            "hard_stop": is_hard_stop,
             "phase_class": cls, "phase_class_reason": phase_class_reason_for(phase),
             "model_wanted": mp_model or model_for_class(cls),
             "model_policy_ok": mp_ok,
@@ -710,12 +742,13 @@ def pack_brief(name, wo, phase, pack_path):
         v.append("qa-model gate REQUIRED")
     if verify.get("vision"):
         v.append(f"vision check: {verify['vision']}")
-    _, mp_model, _ = enforce_phase_model_policy(phase)
+    _, mp_model, _ = enforce_phase_model_policy(phase, wo=wo)
+    target_s2 = mp_model or contract_worker_model_for(wo)
     stage = str(phase.get("execution_stage") or "").strip()
     if stage in ALLOWED_FABLE_STAGES:
         model_gate_line = (
             f"MODEL POLICY (HARD STOP): Spawn isolated Stage 2 Revit worker pinned strictly to "
-            f"{STAGE2_REVIT_MODEL} (<120k context, 5m cache TTL). If resolvedModel != {STAGE2_REVIT_MODEL}, "
+            f"{target_s2} (<120k context, 5m cache TTL). If resolvedModel != {target_s2}, "
             f"STOP IMMEDIATELY with zero Revit calls. Front desk stays on {STAGE1_GOOGLE_MODEL}."
         )
     else:
@@ -944,7 +977,45 @@ def rebrief_decision(now, pid, st, est, system_alive, signals=(), heartbeat=None
     return out
 
 
-def apply_signals(key, name, proj, lines):
+def wave_blocking_phases(name, wo, proj):
+    """Return list of phase ids blocking the wave.
+    Under Phase 1 card-as-truth protocol, a failed sheet gate or blocked Stage-2 sheet phase blocks the entire wave."""
+    if not isinstance(wo, dict):
+        return []
+    enforced = phase_requires_contract_pack(wo, None) or any(
+        isinstance(p, dict) and (p.get('sheet_code') or p.get('execution_stage') in ALLOWED_FABLE_STAGES)
+        for p in (wo.get('phases') or [])
+    )
+    if not enforced:
+        return []
+    return [
+        pid for pid, st in (proj.get('phases') or {}).items()
+        if isinstance(st, dict) and st.get('status') == 'blocked'
+    ]
+
+
+def report_blocked_sheet_gate_backstop(name, wo, pid, note):
+    """Backstop: if a sheet-bearing phase signals 'blocked', ensure <SHEET>@v<version> state='failed' is upserted."""
+    if not isinstance(wo, dict):
+        return
+    ph = next((p for p in (wo.get('phases') or []) if isinstance(p, dict) and str(p.get('id')) == str(pid)), None)
+    if not ph:
+        return
+    sheet_code = ph.get('sheet_code') or ((ph.get('acceptance') or {}).get('sheet_code'))
+    if not sheet_code:
+        return
+    cmd = ["python3", RUN_STATUS_TOOL, "sheet-gate", "--project", name, "--sheet", str(sheet_code),
+           "--state", "failed", "--note", str(note or f"Phase {pid} blocked")[:400]]
+    full_cmd = cmd if _in_container() else ["docker", "exec", CONTAINER] + cmd
+    try:
+        res = subprocess.run(full_cmd, capture_output=True, text=True, timeout=15)
+        if res.returncode != 0:
+            log(f"{name}: sheet-gate backstop warning for {pid} ({sheet_code}): {(res.stdout or res.stderr)[:180]}")
+    except Exception as e:
+        log(f"{name}: sheet-gate backstop error for {pid}: {e}")
+
+
+def apply_signals(key, name, proj, lines, wo=None):
     """Apply signal lines (already read from the file) to the phase states.
     -> True when a blocked / awaiting_decision phase was re-queued with 'pending'."""
     requeued = False
@@ -965,6 +1036,8 @@ def apply_signals(key, name, proj, lines):
                 proj["phases"][pid].pop("usage", None)
             log(f"{name}: signal {pid} {was} -> {status} {('(' + note + ')') if note else ''}")
             if status == "blocked":
+                if wo is not None:
+                    report_blocked_sheet_gate_backstop(name, wo, pid, note)
                 portal_post(key, ALERT_CHANNEL,
                             f"🚫 Blueprint runner: {name} phase {pid} BLOCKED — {note}",
                             wake=True)
@@ -1024,10 +1097,12 @@ def process_project(key, state, name, wo):
         policy_errors = []
         for ph in wo.get("phases", []):
             pid = ph.get("id")
-            prep = prepare_dispatch(name, ph)
-            mp_ok, mp_model, mp_reason = enforce_phase_model_policy(ph)
+            prep = prepare_dispatch(name, ph, wo=wo)
+            mp_ok, mp_model, mp_reason = enforce_phase_model_policy(ph, wo=wo)
             if not mp_ok:
                 policy_errors.append({"phase": pid, "reason": mp_reason})
+            if prep.get("hard_stop"):
+                policy_errors.append({"phase": pid, "reason": f"HARD STOP: {prep.get('pack_why')}"})
             acc = ph.get("acceptance") if isinstance(ph.get("acceptance"), dict) else {}
             resolved_phases.append({
                 "id": pid,
@@ -1038,7 +1113,8 @@ def process_project(key, state, name, wo):
                 "model_policy_ok": mp_ok,
                 "model_policy_reason": mp_reason,
                 "pack": prep.get("pack"),
-                "pack_ok": bool(prep.get("pack")),
+                "pack_ok": bool(prep.get("pack")) and not prep.get("hard_stop"),
+                "hard_stop": bool(prep.get("hard_stop")),
                 "acceptance_mode": acc.get("mode"),
                 "match_locked_sheet": acc.get("match_locked_sheet"),
                 "verify": ph.get("verify"),
@@ -1104,7 +1180,7 @@ def process_project(key, state, name, wo):
     # 1) Consume new signals
     lines, new_off = read_signals(name, proj.get("offset", 0))
     proj["offset"] = new_off
-    requeued = apply_signals(key, name, proj, lines)
+    requeued = apply_signals(key, name, proj, lines, wo=wo)
 
     # 2) Finished check (after signals so re-queues re-engage)
     if proj.get("finished"):
@@ -1117,9 +1193,15 @@ def process_project(key, state, name, wo):
     # 3) Dispatch next eligible pending phase — STRICTLY one active at a time
     #    (concurrent sessions saving/backing up the same doc = v2 problem)
     now = time.time()
+    wave_blockers = wave_blocking_phases(name, wo, proj)
     if any(s["status"] == "dispatched" for s in proj["phases"].values()):
         pass  # a phase is in flight — wait for its signal
+    elif wave_blockers:
+        if proj.get("wave_blocked_by") != wave_blockers:
+            proj["wave_blocked_by"] = list(wave_blockers)
+            log(f"🚫 {name}: wave halted by failed/blocked sheet phase(s): {', '.join(wave_blockers)}")
     else:
+        proj.pop("wave_blocked_by", None)
         for ph in wo["phases"]:
             pid = ph["id"]
             st = proj["phases"][pid]
@@ -1128,7 +1210,7 @@ def process_project(key, state, name, wo):
             if not deps_done(wo, proj, ph):
                 continue
             # Enforce strict Phase 2 model policy BEFORE any dispatch (wrong-model = STOP)
-            mp_ok, mp_model, mp_reason = enforce_phase_model_policy(ph)
+            mp_ok, mp_model, mp_reason = enforce_phase_model_policy(ph, wo=wo)
             if not mp_ok:
                 st.update({"status": "blocked", "note": mp_reason})
                 log(f"🚫 {name}: {pid} BLOCKED by model policy ({mp_reason})")
@@ -1136,8 +1218,16 @@ def process_project(key, state, name, wo):
                     portal_post(key, ALERT_CHANNEL,
                                 f"🚫 Blueprint runner STOP on {name} {pid}: {mp_reason}", wake=True)
                 break
-            # pack + class right before the dispatch; a failed pack = the old brief text
-            prep = prepare_dispatch(name, ph)
+            # pack + class right before the dispatch; hard-stop if contract standard 404s
+            prep = prepare_dispatch(name, ph, wo=wo)
+            if prep.get("hard_stop"):
+                err_msg = f"HARD STOP building context pack: {prep.get('pack_why')}"
+                st.update({"status": "blocked", "note": err_msg})
+                log(f"🚫 {name}: {pid} BLOCKED by standards fetch hard-stop ({err_msg})")
+                if key:
+                    portal_post(key, ALERT_CHANNEL,
+                                f"🚫 Blueprint runner HARD STOP on {name} {pid}: {err_msg}", wake=True)
+                break
             portal_post(key, CHANNEL, dispatch_text(name, wo, ph, prep), wake=True)
             st.update({"status": "dispatched", "dispatched_at": now, "briefs": 1,
                        "first_dispatched_at": now})
@@ -1174,12 +1264,12 @@ def process_project(key, state, name, wo):
         # what is known so far), so that the re-read stays the last thing before the post.
         prep = None
         if rebrief_decision(now, pid, st, est, system_alive, (), hb)["action"] == "rebrief":
-            prep = prepare_dispatch(name, ph)
+            prep = prepare_dispatch(name, ph, wo=wo)
         fresh, new_off = read_signals(name, proj.get("offset", 0))
         proj["offset"] = new_off
         d = rebrief_decision(now, pid, st, est, system_alive, fresh, hb)
         if fresh:
-            apply_signals(key, name, proj, fresh)
+            apply_signals(key, name, proj, fresh, wo=wo)
         why = d["why"]
         hb_note = d["heartbeat_note"]
         step = str(hb.get("step", ""))[:80] if isinstance(hb, dict) else ""
@@ -1209,7 +1299,7 @@ def process_project(key, state, name, wo):
         elif d["action"] == "rebrief":
             briefs = st.get("briefs", 1)
             if prep is None:              # not expected: same inputs as the decision above
-                prep = prepare_dispatch(name, ph)
+                prep = prepare_dispatch(name, ph, wo=wo)
             portal_post(key, CHANNEL, rebrief(name, wo, ph, st, d, prep), wake=True)
             st["briefs"] = briefs + 1
             st["dispatched_at"] = now
