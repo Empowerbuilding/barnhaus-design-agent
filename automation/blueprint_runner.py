@@ -684,10 +684,45 @@ def build_pack(name, pid):
     return {"ok": False, "hard_stop": False, "path": rel, "why": why}
 
 
+def check_phase_build_specs_gate(wo, phase):
+    """Pre-dispatch gate: if phase requires house.build_specs (sections, details, materials, energy),
+    verify the work_order carries a confirmed non-empty house_build_specs block with state & climate-zone."""
+    if not isinstance(phase, dict) or str(phase.get("execution_stage") or "") == "stage1_scan_2d":
+        return True, ""
+    dom = str(phase.get("domain") or "").strip().lower()
+    sc = str(phase.get("sheet_code") or phase.get("section_code") or "").strip().upper().replace("R-", "")
+    req = (phase.get("requires_build_specs") is True) or (dom in ("sections", "details", "materials", "energy")) or (
+        sc in ("A105", "A105.1", "A106", "A106.1", "A300", "A301", "A302", "A442", "A500", "A500.1", "A501", "A502")
+    )
+    if not req:
+        return True, ""
+    wo_d = wo if isinstance(wo, dict) else {}
+    bs = wo_d.get("house_build_specs")
+    if bs is None:
+        bs = ((wo_d.get("source") or {}).get("contract") or {}).get("build_specs")
+    if not isinstance(bs, dict) or not isinstance(bs.get("fields"), dict) or not bs.get("fields"):
+        return False, "HARD STOP: house.build_specs is absent or empty on dependent phase"
+    if bs.get("confirmed") is not True:
+        return False, "HARD STOP: house.build_specs.confirmed is not true on dependent phase"
+    flds = bs.get("fields") or {}
+    if not flds.get("state") or not (flds.get("climate-zone") or flds.get("climate_zone")):
+        return False, "HARD STOP: house.build_specs.fields missing state or climate-zone"
+    return True, ""
+
+
 def prepare_dispatch(name, phase, wo=None):
     """Right before a dispatch (first brief or re-brief): build the pack, read the class.
-    HARD STOP when a contract-pinned standard returns 404 (never silently fall back on contract-pack phases)."""
+    HARD STOP when a contract-pinned standard returns 404 or when house.build_specs is absent/unconfirmed on a dependent phase."""
     pid = phase.get("id") if isinstance(phase, dict) else None
+    bs_ok, bs_why = check_phase_build_specs_gate(wo, phase)
+    if not bs_ok:
+        log(f"🚫 {name}: {pid} {bs_why} — refusing dispatch")
+        cls = model_class_for(phase)
+        mp_ok, mp_model, mp_reason = enforce_phase_model_policy(phase, wo=wo)
+        return {"pack": None, "pack_why": bs_why, "hard_stop": True,
+                "phase_class": cls, "phase_class_reason": phase_class_reason_for(phase),
+                "model_wanted": mp_model or model_for_class(cls),
+                "model_policy_ok": mp_ok, "model_policy_reason": mp_reason}
     built = build_pack(name, pid)
     strict_pack = phase_requires_contract_pack(wo, phase)
     is_hard_stop = bool((not built["ok"]) and (built.get("hard_stop") or strict_pack))
