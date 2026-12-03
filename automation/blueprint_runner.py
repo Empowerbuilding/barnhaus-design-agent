@@ -98,9 +98,16 @@ STAGE1_GOOGLE_MODEL = "google/gemini-4-carbon"
 STAGE2_REVIT_MODEL = "anthropic/claude-fable-5-2"
 ALLOWED_FABLE_STAGES = ("stage2_revit_worker",)
 MODEL_BY_CLASS = {
-    "mechanical": STAGE1_GOOGLE_MODEL,
+    "mechanical": STAGE2_REVIT_MODEL,
     "judgment": STAGE2_REVIT_MODEL,
 }
+
+
+def assert_revit_fable_only(task_type, model):
+    """Hard guard (Michael, 2026-12-03): Revit drafting is locked to anthropic/claude-fable-5-2 ONLY."""
+    if "revit" in str(task_type or "").lower() and model != "anthropic/claude-fable-5-2":
+        raise ValueError("HARD STOP: Revit drafting is locked to anthropic/claude-fable-5-2 only!")
+    return model
 FRESH_SESSION_NOTE = "This phase is meant to start in a fresh session with only this pack."
 
 # ---- token telemetry, filled from OUTSIDE the turn (M2 condition 3, 2026-11-11) ----
@@ -602,12 +609,11 @@ def enforce_phase_model_policy(phase, wo=None):
     wrong_action = str(mp.get('wrong_model_action') or phase.get('wrong_model_action') or 'STOP').strip().upper()
 
     if stage in ALLOWED_FABLE_STAGES:
-        if not expected_stage2.startswith('anthropic/'):
-            return (False, expected_stage2,
-                    f"STOP: Contract worker_model={expected_stage2!r} must be on anthropic/* lane for Stage 2 Revit worker")
-        if model_req != expected_stage2:
-            return (False, model_req,
-                    f"STOP: Stage 2 Revit worker must pin {expected_stage2}, got {model_req!r}")
+        try:
+            assert_revit_fable_only("revit_stage2_worker", expected_stage2)
+            assert_revit_fable_only("revit_stage2_worker", model_req)
+        except ValueError as exc:
+            return False, model_req or expected_stage2, str(exc)
         if wrong_action != 'STOP':
             return (False, model_req,
                     f"STOP: Stage 2 Revit worker requires wrong_model_action='STOP', got {wrong_action!r}")
@@ -622,7 +628,12 @@ def enforce_phase_model_policy(phase, wo=None):
                     f"STOP: Non-Stage-2 phase (stage={stage!r}) must use Google model, got {model_req!r}")
         return True, model_req, f"{stage} pinned to {model_req} (no Fable outside Stage 2)"
 
-    return True, model_req, f"legacy phase class {cls} -> {model_req}"
+    # Legacy un-staged work-order phases are Revit drafting phases -> hard-lock to anthropic/claude-fable-5-2 ONLY
+    try:
+        assert_revit_fable_only("revit_legacy_phase", model_req)
+    except ValueError as exc:
+        return False, model_req, str(exc)
+    return True, model_req, f"legacy revit phase class {cls} -> {model_req}"
 
 
 def fresh_session_note():
