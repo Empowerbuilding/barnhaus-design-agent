@@ -408,11 +408,25 @@ def _check_naming_discipline(elements):
     return issues
 
 
+_NON_COUNTER_SINK = re.compile(
+    r"\b(mop|floor[-_ ]?sink|service[-_ ]?sink|janitor|pedestal|wall[-_ ]?hung|"
+    r"hand[-_ ]?sink|compartment|comp[-_ ]?sink|3[-_ ]?comp|three[-_ ]?comp|"
+    r"scullery|pot[-_ ]?sink|trough)\b",
+    re.I,
+)
+
+
 def _check_sink_seating(elements):
-    """Every sink must sit in a countertop: bowl bottom slightly below counter
-    top (seated), not sunken deep and not floating above it."""
-    sinks = [e for e in elements if e["category"] == "Plumbing Fixtures"
-             and _SINK.search(f"{e['family']} {e['type']} {e['name']}")]
+    """Every counter-mounted sink must sit in a countertop: bowl bottom slightly
+    below counter top (seated), not sunken deep and not floating above it.
+    Floor mop sinks, floor sinks, pedestal/wall-hung lavs, and commercial
+    freestanding compartment/hand sinks are self-supporting (no counter)."""
+    sinks = [
+        e for e in elements
+        if e["category"] == "Plumbing Fixtures"
+        and _SINK.search(f"{e['family']} {e['type']} {e['name']}")
+        and not _NON_COUNTER_SINK.search(f"{e['family']} {e['type']} {e['name']}")
+    ]
     # Counter candidates, in priority order:
     #   a) name-matched counters (any category, any height)
     #   b) thin slabs (0.1–0.8 ft tall) in placement categories — geometry, not
