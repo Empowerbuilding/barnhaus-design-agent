@@ -704,6 +704,8 @@ def _check_floor_mounted(elements, levels):
             continue
         if _WALL_MOUNTED.search(label):
             continue  # wall/ceiling-mounted (e.g. "Cabinet Over Toilet", "Range Hood")
+        if re.search(r"\b(countertop|counter[-_ ]?mount|tabletop|table[-_ ]?mount|benchtop)\b", label, re.I):
+            continue  # countertop/tabletop appliances sit on stands/worktables
         if not el["bbox"]:
             continue
         min_z = el["bbox"]["min"]["z"]
