@@ -19,6 +19,7 @@ Usage:
                                      # Window/Door Type Mark QA on the OPEN document — marks vs actual dimensions
                                      # (live read; --cached = recent scan of the same document only)
     python3 run.py qa-electrical     # Electrical fixture label QA — flag blank Type Marks
+    python3 run.py qa-elevations [A105,A106]  # Hard Barnhaus Exterior Elevation Standards QA Gate (9 checks)
     python3 run.py read-dims [kw]    # READ existing dimensions (optionally filter views/sheets by keyword)
     python3 run.py assemble-sheets   # Match views → empty sheets (dry run; add --apply to place)
     python3 run.py export-image <view_id> [out.png]  # Export view/sheet image through the tunnel (vision QA)
@@ -390,6 +391,16 @@ def main():
     elif cmd == "qa-electrical":
         from qa.electrical_qa import run_electrical_qa
         run_electrical_qa()
+
+    elif cmd == "qa-elevations":
+        from qa.exterior_elevation_qa import run_exterior_elevation_qa, print_exterior_elevation_report
+        sheets_arg = [s.strip() for s in flags[0].split(",") if s.strip()] if flags and not flags[0].startswith("--") else None
+        rep = run_exterior_elevation_qa(sheet_numbers=sheets_arg)
+        print_exterior_elevation_report(rep)
+        if rep.get("status") == "error":
+            sys.exit(2)
+        if rep.get("fix"):
+            sys.exit(1)
 
     elif cmd == "read-dims":
         from tasks.dimensions.read_dimensions import run as read_dims
