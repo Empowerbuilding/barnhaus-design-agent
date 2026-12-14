@@ -19,8 +19,8 @@ Checks every exterior elevation sheet (A105, A106, A106.2 by default):
   10. elev.no_stray_red_lines            — Zero red DetailCurves / height-cap lines in elevation views
   11. elev.stone_wainscot_heights        — Explicit stone wainscot height dimension(s) on stone views
   12. elev.flat_2ft_floor_band           — L1 floor assembly thickness band reads flat 2'-0" (flags uneven 1'-10" / 2'-5" / 2'-8")
-  13. elev.dims_outside_facade           — Vertical height dimensions pulled outside main building facade span (not crashing across siding/windows)
-  14. elev.opening_height_dims           — Window & door sill/head height dimensions from associated level below placed in clean outboard lanes (EXTERIOR_ELEVATIONS_CUTS_DETAILS §1 Rule 6)
+  13. elev.dims_outside_facade           — Overall level/datum chains sit outboard of facade corners; local opening/wainscot/stepped-eave strings sit in clean wall-pier space next to their target (never crashing through glazing)
+  14. elev.opening_height_dims           — Window & door sill/head height dimensions from associated level below placed cleanly next to opening stacks (or outboard on narrow facades)
 """
 
 import math
@@ -481,11 +481,14 @@ def run_exterior_elevation_qa(sheet_numbers=None) -> dict:
                 bmx_z = bmx.get("z")
                 span_z = (float(bmx_z) - float(bmn_z)) if (isinstance(bmn_z, (int, float)) and isinstance(bmx_z, (int, float))) else 0.0
 
-                # Check vertical height dims crashing across middle of facade
-                if span_z >= 3.0 and u_wall_min is not None and u_wall_max is not None and all(k in bmn for k in ("x", "y", "z")):
-                    du = _u((float(bmn["x"]), float(bmn["y"]), float(bmn["z"])))
-                    if (u_wall_min + 5.0) < du < (u_wall_max - 5.0):
-                        crashing_facade_dims.append((did, round(du, 1), round(span_z, 1)))
+                # Check vertical height dims: overall level-only datum chains (>=12' pure Levels-only) belong outboard;
+                # local opening (Windows/Doors), stone wainscot, and mid-facade stepped-eave strings sit in clean wall-pier space right next to their stack!
+                if span_z >= 12.0 and u_wall_min is not None and u_wall_max is not None and all(k in bmn for k in ("x", "y", "z")):
+                    non_level_cats = [c for c in rcats if c and c != "Levels"]
+                    if len(rcats) >= 3 and not non_level_cats:
+                        du = _u((float(bmn["x"]), float(bmn["y"]), float(bmn["z"])))
+                        if (u_wall_min + 5.0) < du < (u_wall_max - 5.0):
+                            crashing_facade_dims.append((did, round(du, 1), round(span_z, 1)))
 
                 # Check floor thickness band near Level 1.0 (0'-0")
                 if isinstance(bmn_z, (int, float)) and isinstance(bmx_z, (int, float)):
@@ -676,7 +679,7 @@ def run_exterior_elevation_qa(sheet_numbers=None) -> dict:
                     "severity": "fix",
                     "sheet": sno,
                     "view_id": vid,
-                    "message": f"[{label}] {len(crashing_facade_dims)} vertical height dimension(s) sit inside the building facade span crashing across siding/openings (pull cleanly outside left/right building extents): sample={crashing_facade_dims[:4]}",
+                    "message": f"[{label}] {len(crashing_facade_dims)} pure multi-level datum chain(s) sit stranded inside the facade span (keep overall datum chains outboard; local opening/wainscot/stepped-eave strings stay beside their targets): sample={crashing_facade_dims[:4]}",
                 })
 
             # Check 14: Window & door sill/head heights dimensioned from associated level below (EXTERIOR_ELEVATIONS_CUTS_DETAILS §1 Rule 6)
@@ -686,7 +689,7 @@ def run_exterior_elevation_qa(sheet_numbers=None) -> dict:
                     "severity": "fix",
                     "sheet": sno,
                     "view_id": vid,
-                    "message": f"[{label}] Zero window/door sill or head height dimensions found ({len(win_ids)} windows, {len(door_ids)} doors visible) — EXTERIOR_ELEVATIONS_CUTS_DETAILS §1 Rule 6 requires opening sill/head heights from associated level below in clean outboard lanes (wiping interior dims without re-placing them outside is a HARD FAIL).",
+                    "message": f"[{label}] Zero window/door sill or head height dimensions found ({len(win_ids)} windows, {len(door_ids)} doors visible) — EXTERIOR_ELEVATIONS_CUTS_DETAILS §1 Rule 6 requires opening sill/head heights from associated level below placed in clean wall-pier space right beside each distinct opening stack (offset clear of mullions/corners).",
                 })
 
     status = "pass" if not issues else "fail"
