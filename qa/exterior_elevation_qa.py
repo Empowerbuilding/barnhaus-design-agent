@@ -162,14 +162,9 @@ def _cat_ogs(eid_cache, view_id, bic_name):
 
 
 def _glass_subcat_ids():
-    """Return all Glass / Glazing subcategory integer ElementIds under OST_Windows and OST_Doors."""
-    out = {}
-    try:
-        ok_d, doc_h, _ = _inv(class_name="Autodesk.Revit.DB.Document", method_name="__current__", arguments=[])
-        # Fallback via document Category lookup from first window/door element if needed
-    except Exception:
-        doc_h = None
-    for label, bic in (("windows", "OST_Windows"), ("doors", "OST_Doors")):
+    """Return Glass / Glazing subcategory integer ElementIds and sky-blue glass material status."""
+    out = {"windows": [], "doors": [], "sky_blue_glass_mats": []}
+    for label in ("windows", "doors"):
         ids = []
         try:
             els = (_res("revit.get_elements_info", {"category": "Windows" if label == "windows" else "Doors", "limit": 1}).get("elements") or [])
@@ -191,9 +186,41 @@ def _glass_subcat_ids():
                                         cid = _idv(_getp(cur["id"], "Id"))
                                         if cid != -1:
                                             ids.append((nm, cid))
+                                        mat = _getp(cur["id"], "Material")
+                                        if isinstance(mat, dict) and mat.get("id"):
+                                            mid = _idv(_getp(mat["id"], "Id"))
+                                            pat = _idv(_getp(mat["id"], "SurfaceForegroundPatternId"))
+                                            col = _rgb(_getp(mat["id"], "SurfaceForegroundPatternColor"))
+                                            if pat > 0 and _is_sky_blue(col):
+                                                out["sky_blue_glass_mats"].append((nm, mid, col))
         except Exception:
             pass
         out[label] = ids
+    if not out["sky_blue_glass_mats"]:
+        try:
+            wins = (_res("revit.get_elements_info", {"category": "Windows", "limit": 3}).get("elements") or [])
+            seen_mids = set()
+            for w in wins:
+                ok_m, mids_h, _ = _inv(target_id=str(w["id"]), class_name="Autodesk.Revit.DB.Element", method_name="GetMaterialIds", arguments=[False])
+                if ok_m and isinstance(mids_h, dict) and mids_h.get("id"):
+                    ok_e, en, _ = _inv(target_id=mids_h["id"], class_name="System.Collections.IEnumerable", method_name="GetEnumerator", arguments=[])
+                    if ok_e and isinstance(en, dict) and en.get("id"):
+                        for _ in range(15):
+                            ok_n, mv, _ = _inv(target_id=en["id"], class_name="System.Collections.IEnumerator", method_name="MoveNext", arguments=[])
+                            if not ok_n or str(_val(mv)).lower() != "true":
+                                break
+                            cur = _getp(en["id"], "Current")
+                            mid = _idv(cur)
+                            if mid > 0 and mid not in seen_mids:
+                                seen_mids.add(mid)
+                                mn = str(_val(_getp(mid, "Name")) or "")
+                                if "glass" in mn.lower() or "glaz" in mn.lower():
+                                    pat = _idv(_getp(mid, "SurfaceForegroundPatternId"))
+                                    col = _rgb(_getp(mid, "SurfaceForegroundPatternColor"))
+                                    if pat > 0 and _is_sky_blue(col):
+                                        out["sky_blue_glass_mats"].append((mn, mid, col))
+        except Exception:
+            pass
     return out
 
 
@@ -253,6 +280,7 @@ def run_exterior_elevation_qa(sheet_numbers=None) -> dict:
 
     glass_subcats = _glass_subcat_ids()
     eid_cache = {}
+    tag_type_cache = {}
     issues = []
     checked_views = []
 
@@ -535,11 +563,16 @@ def run_exterior_elevation_qa(sheet_numbers=None) -> dict:
                     fname = str(tg.get("family_name") or "")
                     if tid and not fname:
                         try:
-                            tid_type = _getp(tid, "GetTypeId")
-                            sym = _getp(tid, "Symbol")
-                            if isinstance(sym, dict) and sym.get("id"):
-                                fname = str(_val(_getp(sym["id"], "FamilyName")) or "")
-                                tname = tname or str(_val(_getp(sym["id"], "Name")) or "")
+                            ok_t, tid_type_h, _ = _inv(target_id=str(tid), class_name="Autodesk.Revit.DB.Element", method_name="GetTypeId", arguments=[])
+                            type_int = _idv(tid_type_h) if ok_t else -1
+                            if type_int > 0:
+                                if type_int not in tag_type_cache:
+                                    tag_type_cache[type_int] = (
+                                        str(_val(_getp(type_int, "FamilyName")) or ""),
+                                        str(_val(_getp(type_int, "Name")) or ""),
+                                    )
+                                fname, cached_tn = tag_type_cache[type_int]
+                                tname = tname or cached_tn
                         except Exception:
                             pass
                     fn_low = fname.strip().lower()
@@ -580,8 +613,9 @@ def run_exterior_elevation_qa(sheet_numbers=None) -> dict:
                     "message": f"[{label}] Whole-category OST_Windows has blue foreground fill {wcol} (paints frames blue — apply RGB(206,228,238) to Glass subcategory).",
                 })
             win_glass_subs = glass_subcats.get("windows") or []
-            glass_shaded_blue = False
-            checked_glass_ogs = []
+            sky_blue_mats = glass_subcats.get("sky_blue_glass_mats") or []
+            glass_shaded_blue = bool(sky_blue_mats)
+            checked_glass_ogs = list(sky_blue_mats)
             for gname, gid in win_glass_subs:
                 go = _ogs_by_cat_id(eid_cache, vid, gid)
                 checked_glass_ogs.append((gname, gid, go.get("fg_pat"), go.get("fg_col")))
