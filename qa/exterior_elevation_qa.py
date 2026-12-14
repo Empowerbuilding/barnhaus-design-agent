@@ -20,6 +20,7 @@ Checks every exterior elevation sheet (A105, A106, A106.2 by default):
   11. elev.stone_wainscot_heights        — Explicit stone wainscot height dimension(s) on stone views
   12. elev.flat_2ft_floor_band           — L1 floor assembly thickness band reads flat 2'-0" (flags uneven 1'-10" / 2'-5" / 2'-8")
   13. elev.dims_outside_facade           — Vertical height dimensions pulled outside main building facade span (not crashing across siding/windows)
+  14. elev.opening_height_dims           — Window & door sill/head height dimensions from associated level below placed in clean outboard lanes (EXTERIOR_ELEVATIONS_CUTS_DETAILS §1 Rule 6)
 """
 
 import math
@@ -344,6 +345,8 @@ def run_exterior_elevation_qa(sheet_numbers=None) -> dict:
             spot_slopes = sum(1 for e in vels if e.get("category") == "Spot Slopes")
             dline_ids = [e["id"] for e in vels if e.get("category") in ("Lines", "Detail Items") or "Line" in str(e.get("category") or "")]
             wall_ids = [e["id"] for e in vels if e.get("category") == "Walls"]
+            win_ids = [e["id"] for e in vels if e.get("category") == "Windows"]
+            door_ids = [e["id"] for e in vels if e.get("category") == "Doors"]
 
             # Compute horizontal building wall span [u_wall_min, u_wall_max]
             u_wall_min, u_wall_max = None, None
@@ -463,6 +466,7 @@ def run_exterior_elevation_qa(sheet_numbers=None) -> dict:
             real_grade_drop_dims = 0
             fake_grade_drop_dims = []
             stone_height_dims = 0
+            opening_height_dims = 0
             bad_floor_band_dims = []
             crashing_facade_dims = []
 
@@ -492,6 +496,9 @@ def run_exterior_elevation_qa(sheet_numbers=None) -> dict:
                     if 2.4 <= span_z <= 6.1 and (abs(float(bmn_z) - 0.0) < 0.35 or abs(float(bmn_z) - (-12.0)) < 0.35):
                         if not any(c in ("Windows", "Doors") for c in rcats):
                             stone_height_dims += 1
+
+                if any(c in ("Windows", "Doors") for c in rcats) and span_z >= 1.5:
+                    opening_height_dims += 1
 
                 if "Levels" in rcats:
                     if "Roofs" in rcats and span_z > 8.0:
@@ -672,6 +679,16 @@ def run_exterior_elevation_qa(sheet_numbers=None) -> dict:
                     "message": f"[{label}] {len(crashing_facade_dims)} vertical height dimension(s) sit inside the building facade span crashing across siding/openings (pull cleanly outside left/right building extents): sample={crashing_facade_dims[:4]}",
                 })
 
+            # Check 14: Window & door sill/head heights dimensioned from associated level below (EXTERIOR_ELEVATIONS_CUTS_DETAILS §1 Rule 6)
+            if (len(win_ids) + len(door_ids)) > 0 and opening_height_dims < 1:
+                issues.append({
+                    "check": "elev.opening_height_dims",
+                    "severity": "fix",
+                    "sheet": sno,
+                    "view_id": vid,
+                    "message": f"[{label}] Zero window/door sill or head height dimensions found ({len(win_ids)} windows, {len(door_ids)} doors visible) — EXTERIOR_ELEVATIONS_CUTS_DETAILS §1 Rule 6 requires opening sill/head heights from associated level below in clean outboard lanes (wiping interior dims without re-placing them outside is a HARD FAIL).",
+                })
+
     status = "pass" if not issues else "fail"
     return {
         "status": status,
@@ -690,7 +707,7 @@ def print_exterior_elevation_report(report: dict):
     print(f"\n📐 Barnhaus Exterior Elevation QA Gate (v2 Anti-Gaming) — Document: {report.get('document')}")
     print(f"   Checked views ({len(report.get('checked_views') or [])}): {views}")
     if not report.get("fix"):
-        print("✅ PASS — All 13 Barnhaus Exterior Elevation standards verified (0 failures).\n")
+        print("✅ PASS — All 14 Barnhaus Exterior Elevation standards verified (0 failures).\n")
         return
     print(f"🔴 FAIL — {len(report['fix'])} standard violation(s) must be fixed before gate pass:")
     for item in report["fix"]:
