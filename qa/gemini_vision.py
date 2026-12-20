@@ -6,7 +6,7 @@ directly, aggregate findings, and the agent only reads the final report.
 
 Key discovery order:
   1. GEMINI_API_KEY / GOOGLE_API_KEY env var
-  2. OpenClaw models.json (agent container)
+  2. OpenClaw models.json (agent container): the apiKey of its "google" provider, or a key that begins with AIzaSy
 """
 
 import base64
@@ -28,6 +28,13 @@ def _find_key() -> str:
         return key
     try:
         raw = open(MODELS_JSON).read()
+        try:
+            # the apiKey of the google provider as OpenClaw keeps it (keys do not all begin with AIzaSy)
+            key = (json.loads(raw).get("providers") or {}).get("google", {}).get("apiKey")
+            if isinstance(key, str) and key.strip():
+                return key.strip()
+        except ValueError:
+            pass
         m = re.search(r"AIzaSy[A-Za-z0-9_-]+", raw)
         if m:
             return m.group(0)
