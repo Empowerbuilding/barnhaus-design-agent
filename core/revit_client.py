@@ -13,9 +13,11 @@ import os
 import uuid
 from core.constants import WALL, LEVEL, FACE_TO_ROT, WALL_FACE_TO_FRONT
 
-BRIDGE_URL    = os.environ.get("REVIT_BRIDGE_URL", "http://localhost:3000") + "/execute"
-HEALTH_URL    = os.environ.get("REVIT_BRIDGE_URL", "http://localhost:3000") + "/health"
-TOOLS_URL     = os.environ.get("REVIT_BRIDGE_URL", "http://localhost:3000") + "/tools"
+_CONFIGURED_ENV_URL = os.environ.get("REVIT_BRIDGE_URL")
+_BASE_URL     = (_CONFIGURED_ENV_URL or "http://localhost:3000").rstrip("/")
+BRIDGE_URL    = _BASE_URL + "/execute"
+HEALTH_URL    = _BASE_URL + "/health"
+TOOLS_URL     = _BASE_URL + "/tools"
 # MUST be >= the bridge's CommandQueue timeout (90 s). If the client gives up
 # first, the command STILL RUNS in Revit and a retry duplicates the element.
 REQUEST_TIMEOUT = 95  # seconds
@@ -25,21 +27,188 @@ _SESSION = requests.Session()
 
 DRY_RUN = False  # Set True to preview without touching Revit
 
+# Commands from revit-bridge/tools.json (commit 3fb41fe) verified in the add-in
+# C# source to open no Revit Transaction and make no model or document change.
+# Any command not listed here (including invoke_method, try_delete, export_image,
+# filter_elements_by_parameter, raycast_debug, batch_execute, and unknown tools)
+# is treated as able to change a model.
+READ_ONLY_TOOLS = frozenset({
+    "revit.export_view_image_base64",
+    "revit.get_active_view",
+    "revit.get_all_elements_of_type",
+    "revit.get_categories",
+    "revit.get_central_path",
+    "revit.get_compound_structure",
+    "revit.get_dependencies",
+    "revit.get_dependent_elements",
+    "revit.get_design_options",
+    "revit.get_dialog_log",
+    "revit.get_document_info",
+    "revit.get_element_boundary",
+    "revit.get_element_bounding_box",
+    "revit.get_element_bounding_boxes",
+    "revit.get_element_edges",
+    "revit.get_element_faces",
+    "revit.get_element_geometry",
+    "revit.get_element_parameters",
+    "revit.get_element_statistics",
+    "revit.get_element_type",
+    "revit.get_element_workset",
+    "revit.get_elements_by_unique_id",
+    "revit.get_elements_geometry_batch",
+    "revit.get_elements_info",
+    "revit.get_family_category",
+    "revit.get_file_base64",
+    "revit.get_group_members",
+    "revit.get_hosted_elements",
+    "revit.get_journal_tail",
+    "revit.get_link_elements_advanced",
+    "revit.get_link_instances",
+    "revit.get_link_transform",
+    "revit.get_linked_elements",
+    "revit.get_materials_appearance_audit",
+    "revit.get_nested_families",
+    "revit.get_open_dialogs",
+    "revit.get_parameter_value",
+    "revit.get_phase_filters",
+    "revit.get_phases",
+    "revit.get_project_location",
+    "revit.get_recent_changes",
+    "revit.get_request_status",
+    "revit.get_revision_sequences",
+    "revit.get_room_boundary",
+    "revit.get_rvt_links",
+    "revit.get_schedule_data",
+    "revit.get_selection",
+    "revit.get_sheet_info",
+    "revit.get_sheets_audit",
+    "revit.get_type_parameters",
+    "revit.get_view_info",
+    "revit.get_view_templates",
+    "revit.get_viewports_on_sheet",
+    "revit.get_wall_doors",
+    "revit.get_wall_orientation",
+    "revit.get_warnings",
+    "revit.get_workset_owner",
+    "revit.get_workset_visibility",
+    "revit.get_worksets",
+    "revit.health",
+    "revit.inspect_element",
+    "revit.inspect_roof_sketch",
+    "revit.list_color_schemes",
+    "revit.list_dimensions",
+    "revit.list_elements_by_category",
+    "revit.list_families",
+    "revit.list_family_instances",
+    "revit.list_levels",
+    "revit.list_local_families",
+    "revit.list_project_parameters",
+    "revit.list_shared_parameters",
+    "revit.list_sheets",
+    "revit.list_tags_in_view",
+    "revit.list_titleblocks",
+    "revit.list_types",
+    "revit.list_views",
+    "revit.reflect_get",
+})
+
+
+def _normalize_tool(tool: str) -> str:
+    t = (tool or "").strip()
+    if t and not t.startswith("revit."):
+        return "revit." + t
+    return t
+
+
+def is_read_only_tool(tool: str) -> bool:
+    """True only for commands verified not to open a Transaction or change a model."""
+    return _normalize_tool(tool) in READ_ONLY_TOOLS
+
+
+def set_bridge_url(base_url: str) -> None:
+    """Point the client (and REVIT_BRIDGE_URL) at base_url and clear health cache."""
+    global _CONFIGURED_ENV_URL, _BASE_URL, BRIDGE_URL, HEALTH_URL, TOOLS_URL
+    clean = (base_url or "http://localhost:3000").strip().rstrip("/")
+    os.environ["REVIT_BRIDGE_URL"] = clean
+    _CONFIGURED_ENV_URL = clean
+    _BASE_URL = clean
+    BRIDGE_URL = clean + "/execute"
+    HEALTH_URL = clean + "/health"
+    TOOLS_URL = clean + "/tools"
+    _HEALTH_CACHE.update(t=0.0, ok=False)
+
+
+def _sync_urls_from_env() -> None:
+    """Refresh endpoint URLs when REVIT_BRIDGE_URL changed after module import."""
+    global _CONFIGURED_ENV_URL, _BASE_URL, BRIDGE_URL, HEALTH_URL, TOOLS_URL
+    cur = os.environ.get("REVIT_BRIDGE_URL")
+    if cur != _CONFIGURED_ENV_URL:
+        _CONFIGURED_ENV_URL = cur
+        _BASE_URL = (cur or "http://localhost:3000").strip().rstrip("/")
+        BRIDGE_URL = _BASE_URL + "/execute"
+        HEALTH_URL = _BASE_URL + "/health"
+        TOOLS_URL = _BASE_URL + "/tools"
+        _HEALTH_CACHE.update(t=0.0, ok=False)
+
+
+def _apply_call_guards(tool: str, payload: dict) -> tuple[dict | None, str | None]:
+    """Attach expect_document and run_tag on model-changing calls, or return refusal reason."""
+    pl = dict(payload) if isinstance(payload, dict) else {}
+    env_doc = (os.environ.get("REVIT_EXPECT_DOCUMENT") or "").strip()
+    env_run = (os.environ.get("BP_RUN") or "").strip()
+
+    if env_doc and "expect_document" in pl and pl["expect_document"] is not None:
+        raw_given = pl["expect_document"]
+        given = raw_given.strip() if isinstance(raw_given, str) else str(raw_given)
+        if given and given != env_doc:
+            return None, (
+                f"Refused {tool}: call carries expect_document '{given}' "
+                f"but REVIT_EXPECT_DOCUMENT is '{env_doc}'."
+            )
+
+    if not is_read_only_tool(tool):
+        if env_doc:
+            pl["expect_document"] = env_doc
+        if env_run:
+            pl["run_tag"] = env_run
+
+    if tool == "revit.batch_execute" and isinstance(pl.get("commands"), list):
+        guarded_cmds = []
+        for idx, item in enumerate(pl["commands"]):
+            if not isinstance(item, dict):
+                guarded_cmds.append(item)
+                continue
+            sub = dict(item)
+            sub_tool = _normalize_tool(sub.get("tool") or "")
+            sub_pl, err = _apply_call_guards(sub_tool or "revit.batch_execute", sub.get("payload"))
+            if err:
+                return None, f"Refused revit.batch_execute at step {idx}: {err}"
+            sub["payload"] = sub_pl
+            guarded_cmds.append(sub)
+        pl["commands"] = guarded_cmds
+
+    return pl, None
+
 
 # ─────────────────────────────────────────────
 # CORE CALL
 # ─────────────────────────────────────────────
 
-def call(tool: str, payload: dict) -> dict:
+def call(tool: str, payload: dict = None) -> dict:
     """
     Send a command to the Revit MCP bridge.
     Returns normalized dict: {success, result, error, raw}
     """
+    _sync_urls_from_env()
+
     # The bridge dispatch keys on "revit."-prefixed names. Auto-prefix so raw
     # call()s can never fail with "Unknown tool" over a missing prefix
     # (this exact bug stalled the 2026-09-14 rebuild kickoff).
-    if tool and not tool.startswith("revit."):
-        tool = "revit." + tool
+    tool = _normalize_tool(tool)
+
+    payload, refusal = _apply_call_guards(tool, payload)
+    if refusal:
+        return {"success": False, "result": None, "error": refusal, "raw": None}
 
     if DRY_RUN:
         print(f"[DRY RUN] {tool}: {json.dumps(payload, indent=2)}")
@@ -78,6 +247,7 @@ _HEALTH_CACHE = {"t": 0.0, "ok": False}
 
 def health_check(max_age: float = 60.0) -> bool:
     """Returns True if bridge is healthy. Cached for max_age seconds (0 = force)."""
+    _sync_urls_from_env()
     if max_age and time.time() - _HEALTH_CACHE["t"] < max_age and _HEALTH_CACHE["ok"]:
         return True
     try:
@@ -103,6 +273,7 @@ def list_tools() -> dict:
     Call this at session start and after any UpdateBridge.bat run. Never
     promise a command exists without seeing it in this list.
     """
+    _sync_urls_from_env()
     try:
         r = requests.get(TOOLS_URL, timeout=10)
         data = r.json()
