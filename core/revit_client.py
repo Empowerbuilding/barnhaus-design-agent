@@ -263,35 +263,100 @@ def _lock_doc_and_stage(root: str, cur: dict) -> tuple[str | None, str | None]:
     return direct_doc or wo_doc, wo_stage
 
 
+_RUN_FIELDS = ("project", "stage", "seal", "phase", "dispatch")
+
+
+def _clean_run_part(value, max_len: int | None = None) -> str:
+    """Sanitize one field of a run tag as park_flag.run_tag does ('-' when unknown)."""
+    if isinstance(value, (str, int)) and not isinstance(value, bool):
+        cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", str(value).strip())
+    else:
+        cleaned = ""
+    if max_len is not None:
+        cleaned = cleaned[:max_len]
+    return cleaned or "-"
+
+
+def _format_run_tag(project=None, stage=None, seal=None, phase=None, dispatch=None) -> str:
+    """Format 'project=<p>;stage=<s>;seal=<12>;phase=<ph>;dispatch=<d>' as park_flag.run_tag does."""
+    return (
+        f"project={_clean_run_part(project)};"
+        f"stage={_clean_run_part(stage)};"
+        f"seal={_clean_run_part(seal, 12)};"
+        f"phase={_clean_run_part(phase)};"
+        f"dispatch={_clean_run_part(dispatch)}"
+    )
+
+
+def _parse_run_tag(tag) -> dict[str, str | None] | None:
+    """Parse a BP_RUN tag part by part as park_flag.parse_run does ('-' -> None)."""
+    if not isinstance(tag, str):
+        return None
+    s = tag.strip()
+    if not s:
+        return None
+    out: dict[str, str | None] = {}
+    for part in s.split(";"):
+        k, sep, v = part.partition("=")
+        if sep and k in _RUN_FIELDS and k not in out:
+            out[k] = None if v in ("", "-") else v
+    if len(out) == len(_RUN_FIELDS):
+        return out
+    # Keep positional support for legacy 5-part 'project:stage:seal:phase:dispatch' tags.
+    if "=" not in s and ";" not in s and s.count(":") == len(_RUN_FIELDS) - 1:
+        vals = [p.strip() for p in s.split(":")]
+        return {
+            k: (None if v in ("", "-") else v)
+            for k, v in zip(_RUN_FIELDS, vals)
+        }
+    return None
+
+
+def _run_parts_differ(field: str, lock_val: str | None, call_val: str | None) -> bool:
+    """True only when a part is known on both sides and differs."""
+    if lock_val is None or call_val is None:
+        return False
+    if field == "seal":
+        return lock_val[:12] != call_val[:12]
+    if field == "stage":
+        return lock_val.lower() != call_val.lower()
+    return lock_val != call_val
+
+
 def _lock_matches_bp_run(cur: dict, wo_stage: str | None, env_run: str) -> tuple[bool, str]:
+    """Compare lock record and BP_RUN part by part; refuse only when a part known on both sides differs."""
+    explicit = None
     for key in ("run_tag", "run"):
         val = cur.get(key)
         if isinstance(val, str) and val.strip():
             explicit = val.strip()
-            return bool(env_run and env_run == explicit), explicit
+            break
 
-    project = (cur.get("project") or "").strip()
-    phase = (cur.get("phase") or "").strip()
-    dispatch_id = (cur.get("dispatch_id") or "").strip()
-    seal = (cur.get("order_seal") or "").strip()
-    seal12 = seal[:12] if seal else ""
-    label = ":".join(p for p in (project, wo_stage or "", seal12, phase, dispatch_id) if p)
+    if explicit:
+        lock_tag = explicit
+        lock_parts = _parse_run_tag(explicit)
+    else:
+        lock_tag = _format_run_tag(
+            project=cur.get("project"),
+            stage=cur.get("stage") or wo_stage,
+            seal=cur.get("order_seal"),
+            phase=cur.get("phase"),
+            dispatch=cur.get("dispatch_id"),
+        )
+        lock_parts = _parse_run_tag(lock_tag)
 
-    if not env_run:
-        return False, label
-    if env_run == dispatch_id or env_run == label:
-        return True, label
+    call_parts = _parse_run_tag(env_run)
+    if lock_parts is None or call_parts is None:
+        if explicit and env_run and lock_parts is None and call_parts is None:
+            return env_run == explicit, lock_tag
+        # When either side lacks parseable run parts (including BP_RUN unset),
+        # no part is known on both sides, so the client cannot show another run.
+        return True, lock_tag
 
-    tokens = [t for t in re.split(r"[^A-Za-z0-9._-]+", env_run) if t]
-    has_project = project in tokens
-    has_phase = phase in tokens
-    has_dispatch = any(
-        t == dispatch_id
-        or (len(dispatch_id) >= 8 and (t == dispatch_id[:12] or t == dispatch_id[:8]))
-        for t in tokens
-    )
-    has_seal = (not seal12) or (len(tokens) < 4) or (seal12 in tokens)
-    return (has_project and has_phase and has_dispatch and has_seal), label
+    for field in _RUN_FIELDS:
+        if _run_parts_differ(field, lock_parts[field], call_parts[field]):
+            return False, lock_tag
+    return True, lock_tag
 
 
 def _lock_epoch(value) -> int | None:
