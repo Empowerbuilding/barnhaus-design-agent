@@ -194,5 +194,38 @@ class TestExpectDocumentAndRunTag(EnvGuardMixin, unittest.TestCase):
         self.assertIn("Synatschk test", bad.get("error") or "")
 
 
+class TestFalsyResults(EnvGuardMixin, unittest.TestCase):
+    """Item 3: 0, 0.0, False, [], '' come back intact; None only when bridge gave no result."""
+
+    def test_zero_float_zero_false_empty_list_and_empty_text_preserved(self):
+        cases = [
+            (0, int),
+            (0.0, float),
+            (False, bool),
+            ([], list),
+            ("", str),
+        ]
+        for val, expected_type in cases:
+            with self.subTest(val=repr(val)):
+                self.bridge.next_execute_response = {"Status": "ok", "Result": val, "Message": None}
+                res = rc.call("revit.reflect_get", {"target_id": "1", "property_name": "Val"})
+                self.assertTrue(res["success"])
+                self.assertIsNotNone(res["result"])
+                self.assertIsInstance(res["result"], expected_type)
+                self.assertEqual(res["result"], val)
+
+    def test_no_result_returns_none(self):
+        for raw_resp in (
+            {"Status": "ok", "Result": None, "Message": None},
+            {"Status": "ok"},
+            {"status": "ok", "result": None},
+        ):
+            with self.subTest(raw=raw_resp):
+                self.bridge.next_execute_response = raw_resp
+                res = rc.call("revit.get_document_info", {})
+                self.assertTrue(res["success"])
+                self.assertIsNone(res["result"])
+
+
 if __name__ == "__main__":
     unittest.main()

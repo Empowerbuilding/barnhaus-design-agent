@@ -228,7 +228,14 @@ def call(tool: str, payload: dict = None) -> dict:
         r.raise_for_status()
         raw = r.json()
         status  = (raw.get("Status") or raw.get("status") or "").lower()
-        result  = raw.get("Result") or raw.get("result")
+        # Preserve falsy results (0, 0.0, False, [], ""); return None only when
+        # the bridge gave no result.
+        if "Result" in raw and raw["Result"] is not None:
+            result = raw["Result"]
+        elif "result" in raw:
+            result = raw["result"]
+        else:
+            result = None
         message = raw.get("Message") or raw.get("message", "")
         return {
             "success": status == "ok",
