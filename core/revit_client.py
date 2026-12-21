@@ -437,23 +437,26 @@ def call(tool: str, payload: dict = None) -> dict:
 _HEALTH_CACHE = {"t": 0.0, "ok": False}
 
 
-def health_check(max_age: float = 60.0) -> bool:
+def health_check(max_age: float = 60.0, quiet_error: bool = False) -> bool:
     """Returns True if bridge is healthy. Cached for max_age seconds (0 = force)."""
     _sync_urls_from_env()
     if max_age and time.time() - _HEALTH_CACHE["t"] < max_age and _HEALTH_CACHE["ok"]:
         return True
     try:
         r = _SESSION.get(HEALTH_URL, timeout=5)
+        r.raise_for_status()
         data = r.json()
         if data.get("status") == "healthy":
             build = data.get("build", "pre-catalog build (run UpdateBridge.bat)")
             print(f"✅ Bridge healthy — Revit {data.get('revit_version')}, doc: {data.get('active_document')}, build: {build}")
             _HEALTH_CACHE.update(t=time.time(), ok=True)
             return True
-        print(f"⚠️  Bridge unhealthy: {data}")
+        if not quiet_error:
+            print(f"⚠️  Bridge unhealthy: {data}")
         return False
     except Exception as e:
-        print(f"❌ Bridge unreachable: {e}")
+        if not quiet_error:
+            print(f"❌ Bridge unreachable: {e}")
         return False
 
 

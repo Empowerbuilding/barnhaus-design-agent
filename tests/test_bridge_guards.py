@@ -4,13 +4,20 @@ Uses an ephemeral-port loopback HTTP server (127.0.0.1:0) as a stand-in
 for the Revit bridge — never touches localhost:3000 or any live tunnel.
 """
 
+import io
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
+import requests
+
+import run as runner
 from core import revit_client as rc
 
 
@@ -100,9 +107,7 @@ class EnvGuardMixin:
         os.environ["PHASE_ROOT"] = self._tmpdir.name
         self.bridge = FakeBridgeServer().start()
         os.environ["REVIT_BRIDGE_URL"] = self.bridge.base_url
-        rc.BRIDGE_URL = self.bridge.base_url + "/execute"
-        rc.HEALTH_URL = self.bridge.base_url + "/health"
-        rc.TOOLS_URL = self.bridge.base_url + "/tools"
+        rc.set_bridge_url(self.bridge.base_url)
         rc.DRY_RUN = False
 
     def tearDown(self):
@@ -114,6 +119,7 @@ class EnvGuardMixin:
             else:
                 os.environ[k] = v
         rc.BRIDGE_URL, rc.HEALTH_URL, rc.TOOLS_URL = self._saved_urls
+        rc._HEALTH_CACHE.update(t=0.0, ok=False)
 
 
 class TestExpectDocumentAndRunTag(EnvGuardMixin, unittest.TestCase):
@@ -319,6 +325,106 @@ class TestBridgeLock(EnvGuardMixin, unittest.TestCase):
         res = rc.call("revit.create_wall", {"x0": 0})
         self.assertTrue(res["success"])
         self.assertEqual(len(self.bridge.requests), 1)
+
+
+class TestRunnerBridgeSessions(EnvGuardMixin, unittest.TestCase):
+    """Item 5: run.py resolves bridge from bridge_sessions.json for its session and checks /health."""
+
+    def _run_main(self, argv):
+        """Invoke run.main() in-process while blocking any non-127.0.0.1 HTTP traffic."""
+        real_request = rc._SESSION.request
+
+        def guarded_request(method, url, *args, **kwargs):
+            if not url.startswith("http://127.0.0.1:"):
+                raise requests.exceptions.ConnectionError("non-test loopback blocked")
+            return real_request(method, url, *args, **kwargs)
+
+        buf = io.StringIO()
+        code = 0
+        with patch.object(rc._SESSION, "request", side_effect=guarded_request), \
+             patch.object(sys, "argv", ["run.py"] + list(argv)), \
+             redirect_stdout(buf):
+            try:
+                runner.main()
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+        return code, buf.getvalue().strip()
+
+    def test_runner_uses_session_from_bridge_sessions_json(self):
+        os.environ.pop("REVIT_BRIDGE_URL", None)
+        os.environ["BP_SESSION_KEY"] = "agent:main:portal:channel:blueprint-michael"
+        sessions_path = os.path.join(self._tmpdir.name, "bridge_sessions.json")
+        with open(sessions_path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "channels": {
+                    "blueprint-mitch": "http://127.0.0.1:59998",
+                    "blueprint-michael": self.bridge.base_url,
+                }
+            }, fh)
+        self.bridge.next_execute_response = {"Status": "ok", "Result": {"id": 42, "category": "Walls"}}
+
+        code, out = self._run_main(["inspect", "42"])
+
+        self.assertEqual(code, 0, msg=out)
+        paths = [r["path"] for r in self.bridge.requests]
+        self.assertIn("/health", paths)
+        self.assertIn("/execute", paths)
+
+    def test_runner_stops_with_one_sentence_when_session_missing_from_bridge_sessions(self):
+        os.environ.pop("REVIT_BRIDGE_URL", None)
+        os.environ["BP_SESSION_KEY"] = "agent:main:portal:channel:blueprint-michael"
+        sessions_path = os.path.join(self._tmpdir.name, "bridge_sessions.json")
+        with open(sessions_path, "w", encoding="utf-8") as fh:
+            json.dump({"channels": {"blueprint-mitch": self.bridge.base_url}}, fh)
+
+        code, out = self._run_main(["inspect", "42"])
+
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(self.bridge.requests), 0)
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1, msg=f"expected one clear sentence, got: {out!r}")
+        self.assertIn("blueprint-michael", lines[0])
+        self.assertIn("bridge_sessions.json", lines[0])
+
+    def test_runner_stops_with_one_sentence_when_bridge_fails_health(self):
+        os.environ.pop("REVIT_BRIDGE_URL", None)
+        self.bridge.health_status_code = 503
+        self.bridge.health_response = {"status": "unhealthy"}
+        sessions_path = os.path.join(self._tmpdir.name, "bridge_sessions.json")
+        with open(sessions_path, "w", encoding="utf-8") as fh:
+            json.dump({"channels": {"blueprint-mitch": self.bridge.base_url}}, fh)
+
+        code, out = self._run_main(["inspect", "42"])
+
+        self.assertNotEqual(code, 0)
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1, msg=f"expected one clear sentence, got: {out!r}")
+        self.assertIn("/health", lines[0])
+        self.assertIn(self.bridge.base_url, lines[0])
+
+    def test_runner_keeps_working_when_revit_bridge_url_is_set(self):
+        # No bridge_sessions.json in PHASE_ROOT; REVIT_BRIDGE_URL is set.
+        os.environ["REVIT_BRIDGE_URL"] = self.bridge.base_url
+        self.bridge.next_execute_response = {"Status": "ok", "Result": {"id": 7}}
+
+        code, out = self._run_main(["inspect", "7"])
+
+        self.assertEqual(code, 0, msg=out)
+        paths = [r["path"] for r in self.bridge.requests]
+        self.assertIn("/health", paths)
+        self.assertIn("/execute", paths)
+
+    def test_runner_stops_with_one_sentence_when_bridge_sessions_file_absent(self):
+        os.environ.pop("REVIT_BRIDGE_URL", None)
+
+        code, out = self._run_main(["--channel", "blueprint-mitch", "inspect", "7"])
+
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(self.bridge.requests), 0)
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1, msg=f"expected one clear sentence, got: {out!r}")
+        self.assertIn("bridge_sessions.json", lines[0])
+        self.assertIn("blueprint-mitch", lines[0])
 
 
 if __name__ == "__main__":

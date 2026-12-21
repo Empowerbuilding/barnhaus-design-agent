@@ -43,18 +43,108 @@ Usage:
     python3 run.py kit-test                  # OFFLINE: run kit_package fixture pipeline test
 """
 
+import json
+import os
 import sys
 from core.project_state import scan_project, load_state
-from core.revit_client import health_check
+from core.revit_client import health_check, set_bridge_url
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_DEFAULT_SESSION = "blueprint-mitch"
+
+
+def _extract_channel_arg(argv: list[str]) -> tuple[str | None, list[str]]:
+    """Strip optional --channel <session> / --channel=<session> from argv."""
+    channel = None
+    rest = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--channel":
+            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                print("Stopping: --channel requires a session name.")
+                sys.exit(2)
+            channel = argv[i + 1].strip()
+            i += 2
+            continue
+        if arg.startswith("--channel="):
+            channel = arg.split("=", 1)[1].strip()
+            if not channel:
+                print("Stopping: --channel requires a session name.")
+                sys.exit(2)
+            i += 1
+            continue
+        rest.append(arg)
+        i += 1
+    return channel, rest
+
+
+def _current_session_name(cli_channel: str | None) -> str:
+    """Resolve the session key used in bridge_sessions.json['channels']."""
+    if cli_channel:
+        return cli_channel
+    for var in ("REVIT_BRIDGE_CHANNEL", "BP_CHANNEL"):
+        val = (os.environ.get(var) or "").strip()
+        if val:
+            return val
+    raw_key = (os.environ.get("BP_SESSION_KEY") or "").strip()
+    if raw_key:
+        if ":channel:" in raw_key:
+            chan = raw_key.split(":channel:", 1)[1].split(":", 1)[0].strip()
+            if chan:
+                return chan
+        return raw_key
+    return _DEFAULT_SESSION
+
+
+def _resolve_session_bridge_url(cli_channel: str | None) -> tuple[str | None, str | None]:
+    """Return (bridge_url, error_sentence). REVIT_BRIDGE_URL overrides bridge_sessions.json."""
+    env_url = (os.environ.get("REVIT_BRIDGE_URL") or "").strip()
+    if env_url:
+        return env_url.rstrip("/"), None
+
+    session = _current_session_name(cli_channel)
+    raw_key = (os.environ.get("BP_SESSION_KEY") or "").strip()
+    phase_root = (os.environ.get("PHASE_ROOT") or "").strip()
+    if phase_root:
+        bases = [phase_root]
+    else:
+        bases = []
+        for cand in (os.getcwd(), _HERE, os.path.dirname(_HERE)):
+            ap = os.path.abspath(cand)
+            if ap not in bases:
+                bases.append(ap)
+
+    found_file = False
+    for base in bases:
+        path = os.path.join(base, "bridge_sessions.json")
+        if not os.path.isfile(path):
+            continue
+        found_file = True
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        chans = data.get("channels") if isinstance(data, dict) else None
+        if isinstance(chans, dict):
+            url = chans.get(session) or (chans.get(raw_key) if raw_key else None)
+            if isinstance(url, str) and url.strip():
+                return url.strip().rstrip("/"), None
+
+    if found_file:
+        return None, f"Stopping: bridge_sessions.json names no bridge address for session '{session}'."
+    return None, f"Stopping: bridge_sessions.json was not found for session '{session}' and REVIT_BRIDGE_URL is not set."
 
 
 def main():
-    if len(sys.argv) < 2:
+    cli_channel, args = _extract_channel_arg(sys.argv[1:])
+    if not args:
         print(__doc__)
         return
 
-    cmd    = sys.argv[1].lower()
-    flags  = sys.argv[2:]
+    cmd    = args[0].lower()
+    flags  = args[1:]
     auto_fix = "--fix" in flags
 
     # Offline commands — no Revit bridge required
@@ -71,9 +161,15 @@ def main():
         fixture_test.main()
         return
 
+    bridge_url, url_err = _resolve_session_bridge_url(cli_channel)
+    if url_err:
+        print(url_err)
+        sys.exit(1)
+    set_bridge_url(bridge_url)
+
     # Health check first
-    if not health_check():
-        print("❌ Revit bridge not reachable. Open Revit and connect the addin.")
+    if not health_check(max_age=0, quiet_error=True):
+        print(f"Stopping: bridge at {bridge_url} did not answer /health; open Revit and connect the bridge addin.")
         sys.exit(1)
 
     if cmd == "scan":
