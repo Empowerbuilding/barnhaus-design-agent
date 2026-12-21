@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -199,6 +200,103 @@ class TestExpectDocumentAndRunTag(EnvGuardMixin, unittest.TestCase):
         self.assertIn("Other Model", bad.get("error") or "")
         self.assertIn("Synatschk test", bad.get("error") or "")
 
+    def test_expect_document_forgiving_rvt_and_case_preserves_caller_spelling(self):
+        os.environ["BP_RUN"] = "project=synatschk;stage=3D;seal=abc123def456;phase=P11;dispatch=d-77"
+
+        # Variable without .rvt, call with .rvt: allowed, caller's spelling preserved.
+        os.environ["REVIT_EXPECT_DOCUMENT"] = "Synatschk test"
+        res1 = rc.call("revit.create_wall", {"x0": 0, "expect_document": "Synatschk test.rvt"})
+        self.assertTrue(res1["success"])
+        self.assertEqual(len(self.bridge.requests), 1)
+        self.assertEqual(
+            self.bridge.requests[0]["body"]["payload"].get("expect_document"),
+            "Synatschk test.rvt",
+        )
+
+        # Variable with .rvt, call in different case without .rvt: allowed, caller's spelling preserved.
+        self.bridge.requests.clear()
+        os.environ["REVIT_EXPECT_DOCUMENT"] = "Synatschk test.rvt"
+        res2 = rc.call("revit.create_wall", {"x0": 0, "expect_document": "synatschk TEST"})
+        self.assertTrue(res2["success"])
+        self.assertEqual(len(self.bridge.requests), 1)
+        self.assertEqual(
+            self.bridge.requests[0]["body"]["payload"].get("expect_document"),
+            "synatschk TEST",
+        )
+
+        # Partial substring title is still refused and names both values.
+        self.bridge.requests.clear()
+        os.environ["REVIT_EXPECT_DOCUMENT"] = "Synatschk test"
+        bad = rc.call("revit.save_document", {"expect_document": "Synatschk"})
+        self.assertFalse(bad["success"])
+        self.assertEqual(len(self.bridge.requests), 0)
+        self.assertIn("Synatschk", bad.get("error") or "")
+        self.assertIn("Synatschk test", bad.get("error") or "")
+
+    def test_write_call_with_no_environment_variables_set(self):
+        saved_cfg = rc._CONFIGURED_ENV_URL
+        saved_base = rc._BASE_URL
+        saved_urls = (rc.BRIDGE_URL, rc.HEALTH_URL, rc.TOOLS_URL)
+        saved_cwd = os.getcwd()
+        try:
+            for k in self.GUARDED_VARS:
+                os.environ.pop(k, None)
+            rc._CONFIGURED_ENV_URL = None
+            rc._BASE_URL = "http://localhost:3000"
+            rc.BRIDGE_URL = "http://localhost:3000/execute"
+            rc.HEALTH_URL = "http://localhost:3000/health"
+            rc.TOOLS_URL = "http://localhost:3000/tools"
+
+            real_post = rc._SESSION.post
+            posted_urls = []
+
+            def redirect_to_standin(url, *args, **kwargs):
+                posted_urls.append(url)
+                return real_post(self.bridge.base_url + "/execute", *args, **kwargs)
+
+            os.chdir(self._tmpdir.name)
+            with patch.object(rc._SESSION, "post", side_effect=redirect_to_standin):
+                res = rc.call("revit.create_wall", {"x0": 0})
+
+            self.assertTrue(res["success"])
+            self.assertEqual(posted_urls, ["http://localhost:3000/execute"])
+            self.assertEqual(len(self.bridge.requests), 1)
+            sent_payload = self.bridge.requests[0]["body"]["payload"]
+            self.assertEqual(sent_payload, {"x0": 0})
+            self.assertNotIn("expect_document", sent_payload)
+            self.assertNotIn("run_tag", sent_payload)
+
+            # Even when cwd holds a stale lock for localhost:3000, an untagged caller is not blocked.
+            with open(os.path.join(self._tmpdir.name, "bridge_sessions.json"), "w", encoding="utf-8") as fh:
+                json.dump({"channels": {"blueprint-mitch": "http://localhost:3000"}}, fh)
+            os.makedirs(os.path.join(self._tmpdir.name, "projects"), exist_ok=True)
+            now = time.time()
+            with open(
+                os.path.join(self._tmpdir.name, "projects", "bridge_lock__blueprint-mitch.json"),
+                "w",
+                encoding="utf-8",
+            ) as fh:
+                json.dump({
+                    "schema": "bridge-lock/1",
+                    "bridge": "blueprint-mitch",
+                    "project": "synatschk",
+                    "phase": "P11",
+                    "dispatch_id": "d-77",
+                    "taken_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 7200)),
+                    "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60)),
+                }, fh)
+
+            self.bridge.requests.clear()
+            with patch.object(rc._SESSION, "post", side_effect=redirect_to_standin):
+                res2 = rc.call("revit.create_wall", {"x0": 0})
+            self.assertTrue(res2["success"])
+            self.assertEqual(len(self.bridge.requests), 1)
+        finally:
+            os.chdir(saved_cwd)
+            rc._CONFIGURED_ENV_URL = saved_cfg
+            rc._BASE_URL = saved_base
+            rc.BRIDGE_URL, rc.HEALTH_URL, rc.TOOLS_URL = saved_urls
+
 
 class TestFalsyResults(EnvGuardMixin, unittest.TestCase):
     """Item 3: 0, 0.0, False, [], '' come back intact; None only when bridge gave no result."""
@@ -239,7 +337,7 @@ class TestBridgeLock(EnvGuardMixin, unittest.TestCase):
     def _write_lock_fixture(self, bridge_name="blueprint-mitch", project="synatschk",
                             doc="Synatschk test", stage="3d", phase="P9",
                             dispatch_id="99887766aabb", seal="760738899d4d1111",
-                            bridge_url=None):
+                            bridge_url=None, taken_at=None, expires_at=None):
         root = self._tmpdir.name
         sessions_path = os.path.join(root, "bridge_sessions.json")
         sessions = {}
@@ -255,6 +353,7 @@ class TestBridgeLock(EnvGuardMixin, unittest.TestCase):
         with open(os.path.join(proj_dir, "work_order.json"), "w", encoding="utf-8") as fh:
             json.dump({"doc": doc, "stage": stage}, fh)
 
+        now = time.time()
         lock_rec = {
             "schema": "bridge-lock/1",
             "bridge": bridge_name,
@@ -263,8 +362,8 @@ class TestBridgeLock(EnvGuardMixin, unittest.TestCase):
             "phase": phase,
             "dispatch_id": dispatch_id,
             "order_seal": seal,
-            "taken_at": "2026-12-21T20:00:00Z",
-            "expires_at": "2026-12-21T22:00:00Z",
+            "taken_at": taken_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60)),
+            "expires_at": expires_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 3600)),
         }
         lock_file = os.path.join(root, "projects", f"bridge_lock__{bridge_name}.json")
         with open(lock_file, "w", encoding="utf-8") as fh:
@@ -321,6 +420,90 @@ class TestBridgeLock(EnvGuardMixin, unittest.TestCase):
         )
         os.environ["REVIT_EXPECT_DOCUMENT"] = "Synatschk test"
         os.environ["BP_RUN"] = "synatschk:3d:760738899d4d:P5-114:69233d58"
+
+        res = rc.call("revit.create_wall", {"x0": 0})
+        self.assertTrue(res["success"])
+        self.assertEqual(len(self.bridge.requests), 1)
+
+    def test_real_run_tag_with_hyphen_in_part_and_unknown_dash_and_mismatch(self):
+        self._write_lock_fixture(
+            stage="3D",
+            phase="P5-114",
+            dispatch_id="d-77",
+            seal="abc123def4569999",
+        )
+        os.environ["REVIT_EXPECT_DOCUMENT"] = "Synatschk test"
+
+        # Exact match with hyphens inside phase ('P5-114') and dispatch ('d-77').
+        os.environ["BP_RUN"] = "project=synatschk;stage=3D;seal=abc123def456;phase=P5-114;dispatch=d-77"
+        res_same = rc.call("revit.create_wall", {"x0": 0})
+        self.assertTrue(res_same["success"])
+        self.assertEqual(len(self.bridge.requests), 1)
+
+        # Unknown part ('-') on BP_RUN side cannot show another run -> allowed.
+        self.bridge.requests.clear()
+        os.environ["BP_RUN"] = "project=synatschk;stage=3D;seal=abc123def456;phase=P5-114;dispatch=-"
+        res_dash = rc.call("revit.create_wall", {"x0": 0})
+        self.assertTrue(res_dash["success"])
+        self.assertEqual(len(self.bridge.requests), 1)
+
+        # Known differing part ('dispatch=d-78' vs 'd-77') -> refused, naming both real tags.
+        self.bridge.requests.clear()
+        self._write_lock_fixture(
+            stage="3D",
+            phase="P11",
+            dispatch_id="d-77",
+            seal="abc123def4569999",
+        )
+        os.environ["BP_RUN"] = "project=synatschk;stage=3D;seal=abc123def456;phase=P11;dispatch=d-78"
+        res_diff = rc.call("revit.create_wall", {"x0": 0})
+        self.assertFalse(res_diff["success"])
+        self.assertEqual(len(self.bridge.requests), 0)
+        err = res_diff.get("error") or ""
+        self.assertIn("project=synatschk;stage=3D;seal=abc123def456;phase=P11;dispatch=d-77", err)
+        self.assertIn("project=synatschk;stage=3D;seal=abc123def456;phase=P11;dispatch=d-78", err)
+
+    def test_expired_lock_does_not_refuse_write(self):
+        now = time.time()
+        self._write_lock_fixture(
+            stage="3D",
+            phase="P11",
+            dispatch_id="d-77",
+            seal="abc123def4569999",
+            taken_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 7200)),
+            expires_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60)),
+        )
+        os.environ["REVIT_EXPECT_DOCUMENT"] = "Synatschk test"
+        os.environ["BP_RUN"] = "project=synatschk;stage=3D;seal=abc123def456;phase=P11;dispatch=d-78"
+
+        res = rc.call("revit.create_wall", {"x0": 0})
+        self.assertTrue(res["success"])
+        self.assertEqual(len(self.bridge.requests), 1)
+
+    def test_lock_on_other_bridge_for_same_document_does_not_refuse_write(self):
+        # 'blueprint-michael' sorts alphabetically before 'blueprint-mitch' and names the same document.
+        self._write_lock_fixture(
+            bridge_name="blueprint-michael",
+            project="synatschk",
+            doc="Synatschk test",
+            stage="3D",
+            phase="P11",
+            dispatch_id="d-99",
+            seal="abc123def4569999",
+            bridge_url="http://127.0.0.1:59999",
+        )
+        self._write_lock_fixture(
+            bridge_name="blueprint-mitch",
+            project="synatschk",
+            doc="Synatschk test",
+            stage="3D",
+            phase="P11",
+            dispatch_id="d-77",
+            seal="abc123def4569999",
+            bridge_url=self.bridge.base_url,
+        )
+        os.environ["REVIT_EXPECT_DOCUMENT"] = "Synatschk test"
+        os.environ["BP_RUN"] = "project=synatschk;stage=3D;seal=abc123def456;phase=P11;dispatch=d-77"
 
         res = rc.call("revit.create_wall", {"x0": 0})
         self.assertTrue(res["success"])
@@ -425,6 +608,42 @@ class TestRunnerBridgeSessions(EnvGuardMixin, unittest.TestCase):
         self.assertEqual(len(lines), 1, msg=f"expected one clear sentence, got: {out!r}")
         self.assertIn("bridge_sessions.json", lines[0])
         self.assertIn("blueprint-mitch", lines[0])
+
+    def test_runner_stops_on_two_lanes_when_unnamed_and_uses_bp_session_key_lane_name(self):
+        os.environ.pop("REVIT_BRIDGE_URL", None)
+        mitch_bridge = FakeBridgeServer().start()
+        try:
+            sessions_path = os.path.join(self._tmpdir.name, "bridge_sessions.json")
+            with open(sessions_path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "channels": {
+                        "blueprint-mitch": mitch_bridge.base_url,
+                        "blueprint-michael": self.bridge.base_url,
+                    }
+                }, fh)
+            self.bridge.next_execute_response = {"Status": "ok", "Result": {"id": 42}}
+
+            # Unnamed session with 2 lanes must stop in one sentence and touch neither bridge.
+            code, out = self._run_main(["inspect", "42"])
+            self.assertNotEqual(code, 0)
+            self.assertEqual(len(mitch_bridge.requests), 0)
+            self.assertEqual(len(self.bridge.requests), 0)
+            lines = [ln for ln in out.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1, msg=f"expected one clear sentence, got: {out!r}")
+            self.assertIn("bridge_sessions.json", lines[0])
+            self.assertIn("--channel", lines[0])
+            self.assertIn("BP_SESSION_KEY", lines[0])
+
+            # When BP_SESSION_KEY directly holds a lane name of the file, that lane is taken.
+            os.environ["BP_SESSION_KEY"] = "blueprint-michael"
+            code2, out2 = self._run_main(["inspect", "42"])
+            self.assertEqual(code2, 0, msg=out2)
+            self.assertEqual(len(mitch_bridge.requests), 0)
+            paths = [r["path"] for r in self.bridge.requests]
+            self.assertIn("/health", paths)
+            self.assertIn("/execute", paths)
+        finally:
+            mitch_bridge.stop()
 
 
 if __name__ == "__main__":
