@@ -157,23 +157,40 @@ def _sync_urls_from_env() -> None:
         _HEALTH_CACHE.update(t=0.0, ok=False)
 
 
+def _is_doc_title(value) -> bool:
+    """True for a non-empty document title string (excluding compiler '<SET:...>' placeholders)."""
+    return isinstance(value, str) and bool(value.strip()) and not value.strip().startswith("<")
+
+
+def _norm_doc_title(value) -> str:
+    """Normalize a document title: trim outer spaces, forgive a final .rvt, ignore case."""
+    if not _is_doc_title(value):
+        return ""
+    return re.sub(r"\.rvt$", "", value.strip(), flags=re.I).lower()
+
+
 def _apply_call_guards(tool: str, payload: dict) -> tuple[dict | None, str | None]:
     """Attach expect_document and run_tag on model-changing calls, or return refusal reason."""
     pl = dict(payload) if isinstance(payload, dict) else {}
-    env_doc = (os.environ.get("REVIT_EXPECT_DOCUMENT") or "").strip()
+    raw_env_doc = os.environ.get("REVIT_EXPECT_DOCUMENT") or ""
+    env_doc = raw_env_doc.strip() if _is_doc_title(raw_env_doc) else ""
     env_run = (os.environ.get("BP_RUN") or "").strip()
 
-    if env_doc and "expect_document" in pl and pl["expect_document"] is not None:
+    has_given_doc = False
+    if "expect_document" in pl and pl["expect_document"] is not None:
         raw_given = pl["expect_document"]
-        given = raw_given.strip() if isinstance(raw_given, str) else str(raw_given)
-        if given and given != env_doc:
-            return None, (
-                f"Refused {tool}: call carries expect_document '{given}' "
-                f"but REVIT_EXPECT_DOCUMENT is '{env_doc}'."
-            )
+        given = raw_given.strip() if isinstance(raw_given, str) else str(raw_given).strip()
+        if given:
+            has_given_doc = True
+            if env_doc and not _same_doc(given, env_doc):
+                return None, (
+                    f"Refused {tool}: call carries expect_document '{given}' "
+                    f"but REVIT_EXPECT_DOCUMENT is '{env_doc}'."
+                )
 
     if not is_read_only_tool(tool):
-        if env_doc:
+        # Preserve a caller-supplied spelling when it already names the same document.
+        if env_doc and not has_given_doc:
             pl["expect_document"] = env_doc
         if env_run:
             pl["run_tag"] = env_run
@@ -224,9 +241,9 @@ def _plain_folder(name) -> bool:
 
 
 def _same_doc(a: str, b: str) -> bool:
-    strip_rvt = lambda s: re.sub(r"\.rvt$", "", (s or "").strip(), flags=re.I)
-    sa, sb = strip_rvt(a), strip_rvt(b)
-    return bool(sa and sb and sa == sb)
+    """True when two titles name the same document (outer spaces and final .rvt forgiven, case ignored)."""
+    na, nb = _norm_doc_title(a), _norm_doc_title(b)
+    return bool(na and nb and na == nb)
 
 
 def _lock_roots() -> list[str]:

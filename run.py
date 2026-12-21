@@ -50,7 +50,6 @@ from core.project_state import scan_project, load_state
 from core.revit_client import health_check, set_bridge_url
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_DEFAULT_SESSION = "blueprint-mitch"
 
 
 def _extract_channel_arg(argv: list[str]) -> tuple[str | None, list[str]]:
@@ -79,22 +78,22 @@ def _extract_channel_arg(argv: list[str]) -> tuple[str | None, list[str]]:
     return channel, rest
 
 
-def _current_session_name(cli_channel: str | None) -> str:
-    """Resolve the session key used in bridge_sessions.json['channels']."""
+def _current_session_name(cli_channel: str | None) -> tuple[str | None, str | None]:
+    """Return (session_name, raw_bp_session_key_fallback) when named, or (None, None) when unnamed."""
     if cli_channel:
-        return cli_channel
+        return cli_channel, None
     for var in ("REVIT_BRIDGE_CHANNEL", "BP_CHANNEL"):
         val = (os.environ.get(var) or "").strip()
         if val:
-            return val
+            return val, None
     raw_key = (os.environ.get("BP_SESSION_KEY") or "").strip()
     if raw_key:
         if ":channel:" in raw_key:
             chan = raw_key.split(":channel:", 1)[1].split(":", 1)[0].strip()
             if chan:
-                return chan
-        return raw_key
-    return _DEFAULT_SESSION
+                return chan, raw_key
+        return raw_key, raw_key
+    return None, None
 
 
 def _resolve_session_bridge_url(cli_channel: str | None) -> tuple[str | None, str | None]:
@@ -103,8 +102,7 @@ def _resolve_session_bridge_url(cli_channel: str | None) -> tuple[str | None, st
     if env_url:
         return env_url.rstrip("/"), None
 
-    session = _current_session_name(cli_channel)
-    raw_key = (os.environ.get("BP_SESSION_KEY") or "").strip()
+    session, raw_key = _current_session_name(cli_channel)
     phase_root = (os.environ.get("PHASE_ROOT") or "").strip()
     if phase_root:
         bases = [phase_root]
@@ -127,14 +125,39 @@ def _resolve_session_bridge_url(cli_channel: str | None) -> tuple[str | None, st
         except (OSError, ValueError):
             continue
         chans = data.get("channels") if isinstance(data, dict) else None
-        if isinstance(chans, dict):
+        if not isinstance(chans, dict):
+            continue
+
+        if session is not None:
             url = chans.get(session) or (chans.get(raw_key) if raw_key else None)
             if isinstance(url, str) and url.strip():
                 return url.strip().rstrip("/"), None
+        else:
+            # Never assume one designer's lane when the file holds multiple lanes.
+            valid_lanes = [
+                (k.strip(), v.strip().rstrip("/"))
+                for k, v in chans.items()
+                if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+            ]
+            if len(valid_lanes) == 1:
+                return valid_lanes[0][1], None
+            if len(valid_lanes) > 1:
+                lanes_csv = ", ".join(k for k, _ in valid_lanes)
+                return None, (
+                    f"Stopping: bridge_sessions.json holds multiple lanes ({lanes_csv}), "
+                    f"so a session must be named with --channel <lane> or BP_SESSION_KEY (or set REVIT_BRIDGE_URL)."
+                )
 
     if found_file:
-        return None, f"Stopping: bridge_sessions.json names no bridge address for session '{session}'."
-    return None, f"Stopping: bridge_sessions.json was not found for session '{session}' and REVIT_BRIDGE_URL is not set."
+        if session is not None:
+            return None, f"Stopping: bridge_sessions.json names no bridge address for session '{session}'."
+        return None, "Stopping: bridge_sessions.json names no bridge lanes; add a channel entry or set REVIT_BRIDGE_URL."
+    if session is not None:
+        return None, f"Stopping: bridge_sessions.json was not found for session '{session}' and REVIT_BRIDGE_URL is not set."
+    return None, (
+        "Stopping: bridge_sessions.json was not found and no session was named; "
+        "pass --channel <lane> (or set BP_SESSION_KEY) or set REVIT_BRIDGE_URL."
+    )
 
 
 def main():
