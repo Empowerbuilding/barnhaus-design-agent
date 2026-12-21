@@ -227,5 +227,99 @@ class TestFalsyResults(EnvGuardMixin, unittest.TestCase):
                 self.assertIsNone(res["result"])
 
 
+class TestBridgeLock(EnvGuardMixin, unittest.TestCase):
+    """Item 4: bridge lock check against BP_RUN for the same document."""
+
+    def _write_lock_fixture(self, bridge_name="blueprint-mitch", project="synatschk",
+                            doc="Synatschk test", stage="3d", phase="P9",
+                            dispatch_id="99887766aabb", seal="760738899d4d1111",
+                            bridge_url=None):
+        root = self._tmpdir.name
+        sessions_path = os.path.join(root, "bridge_sessions.json")
+        sessions = {}
+        if os.path.exists(sessions_path):
+            with open(sessions_path, encoding="utf-8") as fh:
+                sessions = json.load(fh)
+        sessions.setdefault("channels", {})[bridge_name] = bridge_url or self.bridge.base_url
+        with open(sessions_path, "w", encoding="utf-8") as fh:
+            json.dump(sessions, fh)
+
+        proj_dir = os.path.join(root, "projects", project)
+        os.makedirs(proj_dir, exist_ok=True)
+        with open(os.path.join(proj_dir, "work_order.json"), "w", encoding="utf-8") as fh:
+            json.dump({"doc": doc, "stage": stage}, fh)
+
+        lock_rec = {
+            "schema": "bridge-lock/1",
+            "bridge": bridge_name,
+            "lane": bridge_name,
+            "project": project,
+            "phase": phase,
+            "dispatch_id": dispatch_id,
+            "order_seal": seal,
+            "taken_at": "2026-12-21T20:00:00Z",
+            "expires_at": "2026-12-21T22:00:00Z",
+        }
+        lock_file = os.path.join(root, "projects", f"bridge_lock__{bridge_name}.json")
+        with open(lock_file, "w", encoding="utf-8") as fh:
+            json.dump(lock_rec, fh)
+        return lock_file
+
+    def test_no_lock_allows_write_as_today(self):
+        os.environ["REVIT_EXPECT_DOCUMENT"] = "Synatschk test"
+        os.environ["BP_RUN"] = "synatschk:3d:760738899d4d:P5-114:69233d58"
+
+        res = rc.call("revit.create_wall", {"x0": 0})
+        self.assertTrue(res["success"])
+        self.assertEqual(len(self.bridge.requests), 1)
+
+    def test_lock_with_other_run_for_same_document_refuses_write_and_names_both_runs(self):
+        self._write_lock_fixture(
+            phase="P9", dispatch_id="99887766aabb", seal="760738899d4d1111"
+        )
+        os.environ["REVIT_EXPECT_DOCUMENT"] = "Synatschk test"
+        os.environ["BP_RUN"] = "synatschk:3d:760738899d4d:P5-114:69233d58"
+
+        res = rc.call("revit.create_wall", {"x0": 0})
+
+        self.assertFalse(res["success"])
+        self.assertEqual(len(self.bridge.requests), 0)
+        err = res.get("error") or ""
+        self.assertIn("synatschk:3d:760738899d4d:P5-114:69233d58", err)
+        self.assertIn("99887766aabb", err)
+
+        # Read-only calls still proceed
+        read_res = rc.call("revit.get_document_info", {})
+        self.assertTrue(read_res["success"])
+        self.assertEqual(len(self.bridge.requests), 1)
+
+    def test_lock_with_matching_bp_run_allows_write(self):
+        self._write_lock_fixture(
+            phase="P9", dispatch_id="99887766aabb", seal="760738899d4d1111"
+        )
+        os.environ["REVIT_EXPECT_DOCUMENT"] = "Synatschk test"
+        os.environ["BP_RUN"] = "synatschk:3d:760738899d4d:P9:99887766aabb"
+
+        res = rc.call("revit.create_wall", {"x0": 0})
+        self.assertTrue(res["success"])
+        self.assertEqual(len(self.bridge.requests), 1)
+
+    def test_lock_for_other_document_does_not_block_write(self):
+        self._write_lock_fixture(
+            bridge_name="blueprint-michael",
+            project="whaley",
+            doc="Whaley - Engineering",
+            phase="P4",
+            dispatch_id="11223344ccdd",
+            bridge_url="http://127.0.0.1:59999",
+        )
+        os.environ["REVIT_EXPECT_DOCUMENT"] = "Synatschk test"
+        os.environ["BP_RUN"] = "synatschk:3d:760738899d4d:P5-114:69233d58"
+
+        res = rc.call("revit.create_wall", {"x0": 0})
+        self.assertTrue(res["success"])
+        self.assertEqual(len(self.bridge.requests), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

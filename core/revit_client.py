@@ -10,8 +10,13 @@ import requests
 import json
 import time
 import os
+import re
+import stat
 import uuid
 from core.constants import WALL, LEVEL, FACE_TO_ROT, WALL_FACE_TO_FRONT
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_BRIDGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 _CONFIGURED_ENV_URL = os.environ.get("REVIT_BRIDGE_URL")
 _BASE_URL     = (_CONFIGURED_ENV_URL or "http://localhost:3000").rstrip("/")
@@ -190,6 +195,182 @@ def _apply_call_guards(tool: str, payload: dict) -> tuple[dict | None, str | Non
     return pl, None
 
 
+def _read_plain_json(path: str) -> dict | None:
+    """Read a JSON dict without following symbolic links (matching bridge_lock.py)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(1 << 20)
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def _plain_folder(name) -> bool:
+    return (
+        isinstance(name, str)
+        and bool(name.strip())
+        and name not in (".", "..")
+        and not any(c in name for c in "/\\\x00")
+    )
+
+
+def _same_doc(a: str, b: str) -> bool:
+    strip_rvt = lambda s: re.sub(r"\.rvt$", "", (s or "").strip(), flags=re.I)
+    sa, sb = strip_rvt(a), strip_rvt(b)
+    return bool(sa and sb and sa == sb)
+
+
+def _lock_roots() -> list[str]:
+    phase_root = (os.environ.get("PHASE_ROOT") or "").strip()
+    if phase_root:
+        return [os.path.abspath(phase_root)]
+    seen, roots = set(), []
+    for cand in (os.getcwd(), os.path.dirname(_REPO_ROOT), _REPO_ROOT):
+        ap = os.path.abspath(cand)
+        if ap not in seen:
+            seen.add(ap)
+            roots.append(ap)
+    return roots
+
+
+def _lock_doc_and_stage(root: str, cur: dict) -> tuple[str | None, str | None]:
+    direct_doc = None
+    for key in ("doc", "document", "expect_document"):
+        val = cur.get(key)
+        if isinstance(val, str) and val.strip() and not val.strip().startswith("<SET:"):
+            direct_doc = val.strip()
+            break
+    wo_doc, wo_stage = None, None
+    project = cur.get("project")
+    if _plain_folder(project):
+        wo = _read_plain_json(os.path.join(root, "projects", project, "work_order.json"))
+        if wo:
+            raw_doc = wo.get("doc")
+            if isinstance(raw_doc, str) and raw_doc.strip() and not raw_doc.strip().startswith("<SET:"):
+                wo_doc = raw_doc.strip()
+            raw_stage = wo.get("stage")
+            if isinstance(raw_stage, str) and raw_stage.strip():
+                wo_stage = raw_stage.strip()
+    return direct_doc or wo_doc, wo_stage
+
+
+def _lock_matches_bp_run(cur: dict, wo_stage: str | None, env_run: str) -> tuple[bool, str]:
+    for key in ("run_tag", "run"):
+        val = cur.get(key)
+        if isinstance(val, str) and val.strip():
+            explicit = val.strip()
+            return bool(env_run and env_run == explicit), explicit
+
+    project = (cur.get("project") or "").strip()
+    phase = (cur.get("phase") or "").strip()
+    dispatch_id = (cur.get("dispatch_id") or "").strip()
+    seal = (cur.get("order_seal") or "").strip()
+    seal12 = seal[:12] if seal else ""
+    label = ":".join(p for p in (project, wo_stage or "", seal12, phase, dispatch_id) if p)
+
+    if not env_run:
+        return False, label
+    if env_run == dispatch_id or env_run == label:
+        return True, label
+
+    tokens = [t for t in re.split(r"[^A-Za-z0-9._-]+", env_run) if t]
+    has_project = project in tokens
+    has_phase = phase in tokens
+    has_dispatch = any(
+        t == dispatch_id
+        or (len(dispatch_id) >= 8 and (t == dispatch_id[:12] or t == dispatch_id[:8]))
+        for t in tokens
+    )
+    has_seal = (not seal12) or (len(tokens) < 4) or (seal12 in tokens)
+    return (has_project and has_phase and has_dispatch and has_seal), label
+
+
+def _check_bridge_lock(tool: str, payload: dict) -> str | None:
+    """Refuse model-changing calls when bridge_lock__<bridge>.json names another run for the same document."""
+    if is_read_only_tool(tool):
+        return None
+
+    env_run = (os.environ.get("BP_RUN") or "").strip()
+    raw_doc = payload.get("expect_document") if isinstance(payload, dict) else None
+    call_doc = (raw_doc.strip() if isinstance(raw_doc, str) else "") or (
+        os.environ.get("REVIT_EXPECT_DOCUMENT") or ""
+    ).strip()
+    cur_base = BRIDGE_URL[:-8].rstrip("/") if BRIDGE_URL.endswith("/execute") else _BASE_URL
+
+    for root in _lock_roots():
+        pdir = os.path.join(root, "projects")
+        if not os.path.isdir(pdir):
+            continue
+
+        target_bridge = None
+        sess = _read_plain_json(os.path.join(root, "bridge_sessions.json"))
+        ch = sess.get("channels") if isinstance(sess, dict) else None
+        if isinstance(ch, dict):
+            matching = sorted(
+                k for k, v in ch.items()
+                if isinstance(k, str)
+                and _BRIDGE_NAME_RE.match(k)
+                and isinstance(v, str)
+                and v.strip().rstrip("/") == cur_base
+            )
+            if matching:
+                target_bridge = matching[0]
+
+        try:
+            entries = sorted(os.listdir(pdir))
+        except OSError:
+            continue
+
+        for fname in entries:
+            m = re.match(r"^bridge_lock__(.+)\.json$", fname)
+            if not m:
+                continue
+            bname = m.group(1)
+            if ".broken-" in bname or not _BRIDGE_NAME_RE.match(bname):
+                continue
+            cur = _read_plain_json(os.path.join(pdir, fname))
+            if not cur:
+                continue
+            if cur.get("bridge") is not None and cur.get("bridge") != bname:
+                continue
+            has_explicit_run = any(
+                isinstance(cur.get(k), str) and cur.get(k).strip() for k in ("run_tag", "run")
+            )
+            has_lock_triple = all(
+                isinstance(cur.get(k), str) and cur.get(k).strip()
+                for k in ("project", "phase", "dispatch_id")
+            )
+            if not (has_explicit_run or has_lock_triple):
+                continue
+
+            lock_doc, wo_stage = _lock_doc_and_stage(root, cur)
+            if lock_doc and call_doc:
+                same_document = _same_doc(lock_doc, call_doc)
+            else:
+                same_document = bool(target_bridge and bname == target_bridge)
+            if not same_document:
+                continue
+
+            matched, lock_run = _lock_matches_bp_run(cur, wo_stage, env_run)
+            if not matched:
+                doc_label = lock_doc or call_doc or bname
+                bp_label = env_run or "(unset)"
+                return (
+                    f"Refused {tool}: bridge lock for document '{doc_label}' is held by "
+                    f"run '{lock_run}', not BP_RUN '{bp_label}'."
+                )
+
+    return None
+
+
 # ─────────────────────────────────────────────
 # CORE CALL
 # ─────────────────────────────────────────────
@@ -209,6 +390,10 @@ def call(tool: str, payload: dict = None) -> dict:
     payload, refusal = _apply_call_guards(tool, payload)
     if refusal:
         return {"success": False, "result": None, "error": refusal, "raw": None}
+
+    lock_refusal = _check_bridge_lock(tool, payload)
+    if lock_refusal:
+        return {"success": False, "result": None, "error": lock_refusal, "raw": None}
 
     if DRY_RUN:
         print(f"[DRY RUN] {tool}: {json.dumps(payload, indent=2)}")
