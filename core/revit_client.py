@@ -6,6 +6,7 @@ Bridge URL: http://localhost:3000/execute
 Health:     http://localhost:3000/health
 """
 
+import calendar
 import requests
 import json
 import time
@@ -293,8 +294,18 @@ def _lock_matches_bp_run(cur: dict, wo_stage: str | None, env_run: str) -> tuple
     return (has_project and has_phase and has_dispatch and has_seal), label
 
 
+def _lock_epoch(value) -> int | None:
+    """Parse bridge_lock.py's UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) to epoch seconds."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return calendar.timegm(time.strptime(value[:19], "%Y-%m-%dT%H:%M:%S"))
+    except (ValueError, TypeError):
+        return None
+
+
 def _check_bridge_lock(tool: str, payload: dict) -> str | None:
-    """Refuse model-changing calls when bridge_lock__<bridge>.json names another run for the same document."""
+    """Refuse model-changing calls only when an active lock on the same bridge shows another run holds the same document."""
     if is_read_only_tool(tool):
         return None
 
@@ -304,12 +315,17 @@ def _check_bridge_lock(tool: str, payload: dict) -> str | None:
         os.environ.get("REVIT_EXPECT_DOCUMENT") or ""
     ).strip()
     cur_base = BRIDGE_URL[:-8].rstrip("/") if BRIDGE_URL.endswith("/execute") else _BASE_URL
+    now = time.time()
 
     for root in _lock_roots():
         pdir = os.path.join(root, "projects")
         if not os.path.isdir(pdir):
             continue
 
+        # A lock belongs to one bridge (bridge_lock__<bridge>.json). Only check
+        # the lock of the bridge this call targets; when cur_base is not mapped
+        # in bridge_sessions.json, we cannot tie any lock file to this bridge
+        # without risking cross-bridge false refusals.
         target_bridge = None
         sess = _read_plain_json(os.path.join(root, "bridge_sessions.json"))
         ch = sess.get("channels") if isinstance(sess, dict) else None
@@ -324,49 +340,43 @@ def _check_bridge_lock(tool: str, payload: dict) -> str | None:
             if matching:
                 target_bridge = matching[0]
 
-        try:
-            entries = sorted(os.listdir(pdir))
-        except OSError:
+        if not target_bridge or ".broken-" in target_bridge:
             continue
 
-        for fname in entries:
-            m = re.match(r"^bridge_lock__(.+)\.json$", fname)
-            if not m:
-                continue
-            bname = m.group(1)
-            if ".broken-" in bname or not _BRIDGE_NAME_RE.match(bname):
-                continue
-            cur = _read_plain_json(os.path.join(pdir, fname))
-            if not cur:
-                continue
-            if cur.get("bridge") is not None and cur.get("bridge") != bname:
-                continue
-            has_explicit_run = any(
-                isinstance(cur.get(k), str) and cur.get(k).strip() for k in ("run_tag", "run")
-            )
-            has_lock_triple = all(
-                isinstance(cur.get(k), str) and cur.get(k).strip()
-                for k in ("project", "phase", "dispatch_id")
-            )
-            if not (has_explicit_run or has_lock_triple):
-                continue
+        cur = _read_plain_json(os.path.join(pdir, f"bridge_lock__{target_bridge}.json"))
+        if not cur:
+            continue
+        if cur.get("bridge") is not None and cur.get("bridge") != target_bridge:
+            continue
 
-            lock_doc, wo_stage = _lock_doc_and_stage(root, cur)
-            if lock_doc and call_doc:
-                same_document = _same_doc(lock_doc, call_doc)
-            else:
-                same_document = bool(target_bridge and bname == target_bridge)
-            if not same_document:
-                continue
+        # A lock past its expires_at is cleared on the next start in bridge_lock.py
+        # and must not keep refusing calls after a cut worker's hold ended.
+        exp = _lock_epoch(cur.get("expires_at"))
+        if exp is None or now > exp:
+            continue
 
-            matched, lock_run = _lock_matches_bp_run(cur, wo_stage, env_run)
-            if not matched:
-                doc_label = lock_doc or call_doc or bname
-                bp_label = env_run or "(unset)"
-                return (
-                    f"Refused {tool}: bridge lock for document '{doc_label}' is held by "
-                    f"run '{lock_run}', not BP_RUN '{bp_label}'."
-                )
+        has_explicit_run = any(
+            isinstance(cur.get(k), str) and cur.get(k).strip() for k in ("run_tag", "run")
+        )
+        has_lock_triple = all(
+            isinstance(cur.get(k), str) and cur.get(k).strip()
+            for k in ("project", "phase", "dispatch_id")
+        )
+        if not (has_explicit_run or has_lock_triple):
+            continue
+
+        lock_doc, wo_stage = _lock_doc_and_stage(root, cur)
+        if lock_doc and call_doc and not _same_doc(lock_doc, call_doc):
+            continue
+
+        matched, lock_run = _lock_matches_bp_run(cur, wo_stage, env_run)
+        if not matched:
+            doc_label = lock_doc or call_doc or target_bridge
+            bp_label = env_run or "(unset)"
+            return (
+                f"Refused {tool}: bridge lock for document '{doc_label}' is held by "
+                f"run '{lock_run}', not BP_RUN '{bp_label}'."
+            )
 
     return None
 
